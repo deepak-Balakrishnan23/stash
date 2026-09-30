@@ -121,7 +121,8 @@ $('#dd-save').querySelectorAll('.dd-item').forEach(function(it) {
 
 /* ── Settings sync ──────────────────────────────────────────── */
 
-function save() { chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: cleanSettings(settings) }); }
+// Background drops unknown keys (e.g. _activeMode) and invalid values
+function save() { chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', settings: settings }); }
 
 async function loadState() {
   try {
@@ -134,14 +135,6 @@ async function loadState() {
     applyUI(); updateRecUI();
     if (isRec) { swTab('record'); startTimer(); }
   } catch (e) {}
-}
-
-function cleanSettings(source) {
-  var clean = {};
-  ['captureMode', 'includeMic', 'includeSystemAudio', 'resolution', 'outputFormat', 'saveTo', 'captureFormat'].forEach(function(key) {
-    if (Object.prototype.hasOwnProperty.call(source, key)) clean[key] = source[key];
-  });
-  return clean;
 }
 
 function applyUI() {
@@ -173,13 +166,8 @@ function elapsed() {
 function syncElapsed(ms) { syncedElapsed = Math.max(0, ms || 0); syncedAt = Date.now(); }
 function startTimer() {
   clearInterval(timerIv);
-  el.recTm.textContent = fmtTime(elapsed());
-  timerIv = setInterval(function() { if (!isRec) { clearInterval(timerIv); return; } el.recTm.textContent = fmtTime(elapsed()); }, 250);
-}
-function fmtTime(ms) {
-  var s = Math.floor(ms / 1000), sec = s % 60, min = Math.floor(s / 60) % 60, hr = Math.floor(s / 3600);
-  if (hr > 0) return hr + ':' + String(min).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
-  return String(min).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
+  el.recTm.textContent = stashFmtTime(elapsed());
+  timerIv = setInterval(function() { if (!isRec) { clearInterval(timerIv); return; } el.recTm.textContent = stashFmtTime(elapsed()); }, 250);
 }
 
 /* ── Recording Controls ─────────────────────────────────────── */
@@ -254,11 +242,10 @@ function updateRecUI() {
     el.actCtrls.classList.toggle('hidden', isCam);
     if (isPaused && !isCam) {
       el.recSt.classList.add('paused'); el.recSt.querySelector('.rec-lbl').textContent = 'Paused';
-      el.pauseBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
     } else {
       el.recSt.classList.remove('paused'); el.recSt.querySelector('.rec-lbl').textContent = isCam ? 'Camera' : 'Recording';
-      el.pauseBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
     }
+    el.pauseBtn.innerHTML = stashPauseIcon(isPaused && !isCam);
   } else {
     el.recSt.classList.add('hidden'); el.recSt.classList.remove('paused');
     el.recBtn.classList.remove('on'); el.actCtrls.classList.add('hidden');
@@ -335,7 +322,7 @@ async function loadLib() {
 
       dlBtn.onclick = async function() {
         dlBtn.style.pointerEvents = 'none';
-        var res = await chrome.runtime.sendMessage({ type: 'DOWNLOAD_RECORDING', recordingId: rec.id, recording: rec });
+        var res = await chrome.runtime.sendMessage({ type: 'DOWNLOAD_RECORDING', recordingId: rec.id });
         dlBtn.style.pointerEvents = '';
         toast(res && res.error ? res.error : (settings.saveTo === 'cloud' ? 'Uploaded' : 'Downloaded'), res && res.error ? 'err' : 'ok');
       };
@@ -389,17 +376,9 @@ chrome.runtime.onMessage.addListener(function(m) {
   syncElapsed(m.elapsed || 0);
   if (m.mode) settings._activeMode = m.mode;
   if (!isRec) settings._activeMode = null;
-  if (m.elapsed) el.recTm.textContent = fmtTime(m.elapsed);
+  if (m.elapsed) el.recTm.textContent = stashFmtTime(m.elapsed);
   if (isRec) startTimer(); else clearInterval(timerIv);
   updateRecUI();
 });
 
-/* ── Service-worker keep-alive (popup lifetime only) ────────── */
-
-function keepAlive() {
-  try { var p = chrome.runtime.connect({ name: 'keepAlive' }); p.onDisconnect.addListener(function() { setTimeout(keepAlive, 1000); }); }
-  catch (e) { setTimeout(keepAlive, 2000); }
-}
-
 loadState();
-keepAlive();

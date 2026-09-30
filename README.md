@@ -50,8 +50,9 @@ stash/
 ### How capture works
 
 - **This Tab / Desktop** — recorded in the offscreen document (`tabCapture` /
-  `getDisplayMedia`), streamed to IndexedDB, downloaded via an anchor click from
-  the persistent offscreen context.
+  `getDisplayMedia`), stored in IndexedDB, downloaded via an anchor click from
+  the persistent offscreen context. The in-page toolbar is injected only into
+  the tab you start recording from — Stash has no access to other sites.
 - **Camera** — opens a dedicated window (`camera.html`) with live preview and its
   own controls. Works everywhere, including restricted pages where in-page
   injection isn't allowed.
@@ -64,11 +65,11 @@ stash/
 |---|---|
 | `tabCapture` | Capture the active tab's video/audio |
 | `storage` | Save settings and recordings locally |
-| `downloads` | Save screenshots to your device |
 | `scripting` | In-page toolbar + screenshot selection overlays |
 | `offscreen` | Run media encoding in a background document |
 | `activeTab` | Capture the visible tab for screenshots |
-| `alarms` | Daily cleanup of old recordings |
+| `alarms` | Daily cleanup of old recordings, long-recording check-ins |
+| `notifications` | "Still recording?" prompt every 10 minutes |
 | `identity` *(optional)* | Requested only when you connect Google Drive |
 
 ## Privacy

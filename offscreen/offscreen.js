@@ -4,16 +4,14 @@
    ═══════════════════════════════════════════════════════════════ */
 
 var mediaRecorder = null, displayStream = null, mixedStream = null, audioContext = null;
-var recordedChunks = [], currentRecordingId = null, chunkIndex = 0;
+var recordedChunks = [], keepAliveIv = null;
 var currentOutput = { format: 'webm', mimeType: 'video/webm', warning: null };
 
 /* ── Recording Engine ───────────────────────────────────────── */
 
 async function startRecording(settings, rid, streamId) {
   try {
-    currentRecordingId = rid;
     recordedChunks     = [];
-    chunkIndex         = 0;
     currentOutput      = stashPickMime(settings.outputFormat);
 
     var isTabCapture = !!streamId;
@@ -73,11 +71,8 @@ async function startRecording(settings, rid, streamId) {
       videoBitsPerSecond: dim.bps
     });
 
-    mediaRecorder.ondataavailable = async function(e) {
-      if (e.data && e.data.size > 0) {
-        recordedChunks.push(e.data);
-        try { await stashStoreChunk(currentRecordingId, chunkIndex++, e.data); } catch (err) {}
-      }
+    mediaRecorder.ondataavailable = function(e) {
+      if (e.data && e.data.size > 0) recordedChunks.push(e.data);
     };
 
     // Auto-stop when the user ends capture via Chrome's native sharing UI
@@ -86,6 +81,9 @@ async function startRecording(settings, rid, streamId) {
     });
 
     mediaRecorder.start(1000);
+    // Service worker holds recording state and idles out after 30s without
+    // events, so ping it for as long as we record.
+    keepAliveIv = setInterval(function() { chrome.runtime.sendMessage({ target: 'background', type: 'PING' }).catch(function() {}); }, 20000);
     return { success: true, actualFormat: currentOutput.format, warning: currentOutput.warning };
   } catch (e) {
     cleanup();
@@ -98,10 +96,8 @@ function stopRecording(rid) {
     if (!mediaRecorder || mediaRecorder.state === 'inactive') { resolve({ error: 'Recorder inactive' }); return; }
     mediaRecorder.onstop = async function() {
       try {
-        var all  = recordedChunks.length > 0 ? recordedChunks : await stashGetAllChunks(rid);
-        var blob = new Blob(all, { type: currentOutput.mimeType });
+        var blob = new Blob(recordedChunks, { type: currentOutput.mimeType });
         await stashStoreBlob(rid, blob);
-        await stashClearChunks(rid);
         var out = { success: true, size: blob.size, actualFormat: currentOutput.format, warning: currentOutput.warning };
         cleanup();
         resolve(out);
@@ -118,9 +114,9 @@ function cleanup() {
   [displayStream, mixedStream].forEach(function(s) { if (s) s.getTracks().forEach(function(t) { t.stop(); }); });
   displayStream = mixedStream = null;
   if (audioContext) { audioContext.close().catch(function() {}); audioContext = null; }
+  clearInterval(keepAliveIv);
   mediaRecorder  = null;
   recordedChunks = [];
-  chunkIndex     = 0;
   currentOutput  = { format: 'webm', mimeType: 'video/webm', warning: null };
 }
 
@@ -133,15 +129,38 @@ async function downloadFromIDB(rid, filename) {
   return { success: true };
 }
 
-/* Base64 of a stored blob — only for the Google Drive multipart upload path */
-async function getBlobBase64(rid) {
-  var b = await stashGetBlob(rid);
-  if (!b) return null;
-  return new Promise(function(ok) {
-    var r = new FileReader();
-    r.onloadend = function() { ok(r.result.split(',')[1]); };
-    r.readAsDataURL(b);
+/* ── Google Drive upload (resumable: works for any size) ─────── */
+
+async function uploadToDrive(token, rid, filename, mimeType) {
+  var blob = await stashGetBlob(rid);
+  if (!blob) return { error: 'Recording data not found' };
+  var auth = { Authorization: 'Bearer ' + token };
+
+  var q = encodeURIComponent("name='Stash' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+  var searchRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=files(id)&q=' + q, { headers: auth });
+  if (!searchRes.ok) return { error: 'Failed to access Google Drive' };
+  var files = (await searchRes.json()).files || [];
+  var folderId = files.length ? files[0].id : null;
+  if (!folderId) {
+    var cf = await fetch('https://www.googleapis.com/drive/v3/files', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, auth),
+      body: JSON.stringify({ name: 'Stash', mimeType: 'application/vnd.google-apps.folder' })
+    });
+    if (!cf.ok) return { error: 'Failed to create Stash folder in Drive' };
+    folderId = (await cf.json()).id;
+  }
+
+  var init = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink', {
+    method: 'POST',
+    headers: Object.assign({ 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': mimeType }, auth),
+    body: JSON.stringify({ name: filename, mimeType: mimeType, parents: [folderId] })
   });
+  var session = init.ok && init.headers.get('Location');
+  if (!session) return { error: 'Upload to Drive failed' };
+  var up = await fetch(session, { method: 'PUT', headers: { 'Content-Type': mimeType }, body: blob });
+  if (!up.ok) return { error: 'Upload to Drive failed' };
+  return { success: true, file: await up.json() };
 }
 
 /* ── Resolution → capture dimensions + video bitrate ────────── */
@@ -169,41 +188,34 @@ function loadImage(url) {
 
 /* ── PDF export (high-quality single-image PDF) ─────────────── */
 
-function u8ToBase64(u8) {
-  var out = '', CH = 0x8000;
-  for (var i = 0; i < u8.length; i += CH) out += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
-  return btoa(out);
-}
-
-/* Render a PNG dataUrl into a PDF, embedding the screenshot at full
-   resolution. Page is fit to A4 width so it opens/prints cleanly, but the
-   image stays full-res so zooming in stays sharp. Returns base64 PDF bytes. */
-async function buildPdf(dataUrl) {
-  var img = await loadImage(dataUrl);
-  var iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
-
-  var c = document.getElementById('composite');
-  c.width = iw; c.height = ih;
-  var ctx = c.getContext('2d');
-  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, iw, ih); // flatten transparency on white
-  ctx.drawImage(img, 0, 0);
-  var jpegUrl = c.toDataURL('image/jpeg', 0.98);          // visually lossless, keeps size sane
+/* Save the composite canvas as PNG, or as a PDF that embeds the image at
+   full resolution. PDF page is fit to A4 width so it opens/prints cleanly,
+   but zooming in stays sharp. Everything is saved from here, so screenshots
+   never travel back over messaging and need no `downloads` permission. */
+async function saveCanvas(c, filename, format) {
+  var toBlob = function(type, q) { return new Promise(function(ok) { c.toBlob(ok, type, q); }); };
+  var blob;
+  if (format === 'pdf') {
+    var ctx = c.getContext('2d');
+    ctx.globalCompositeOperation = 'destination-over';   // flatten transparency on white
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+    var jpeg = await toBlob('image/jpeg', 0.98);          // visually lossless, keeps size sane
+    blob = jpeg && pdfFromJpeg(jpeg, c.width, c.height);
+  } else {
+    blob = await toBlob('image/png');
+  }
   c.width = 0; c.height = 0;
-
-  var b64 = jpegUrl.split(',')[1], bin = atob(b64), jpeg = new Uint8Array(bin.length);
-  for (var i = 0; i < bin.length; i++) jpeg[i] = bin.charCodeAt(i);
-
-  return { base64: pdfFromJpeg(jpeg, iw, ih) };
+  if (!blob) throw new Error('Screenshot export failed');
+  stashDownloadBlob(blob, filename + '.' + (format === 'pdf' ? 'pdf' : 'png'));
+  return { success: true };
 }
 
 function pdfFromJpeg(jpeg, iw, ih) {
   var pageW = 595.28;              // A4 width in points
   var pageH = pageW * ih / iw;     // one tall page, aspect preserved
-  var enc = new TextEncoder();
   var parts = [], offsets = [], length = 0;
-  function push(u8) { parts.push(u8); length += u8.length; }
-  function str(s)   { push(enc.encode(s)); }
-  function obj()    { offsets.push(length); }
+  function str(s) { parts.push(s); length += s.length; }  // all ASCII: chars == bytes
+  function obj()  { offsets.push(length); }
 
   str('%PDF-1.4\n');
   obj(); str('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
@@ -211,8 +223,8 @@ function pdfFromJpeg(jpeg, iw, ih) {
   obj(); str('3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pageW.toFixed(2) + ' ' + pageH.toFixed(2) +
              '] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n');
   obj(); str('4 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + iw + ' /Height ' + ih +
-             ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpeg.length + ' >>\nstream\n');
-  push(jpeg);
+             ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpeg.size + ' >>\nstream\n');
+  parts.push(jpeg); length += jpeg.size;
   str('\nendstream\nendobj\n');
   var content = 'q ' + pageW.toFixed(2) + ' 0 0 ' + pageH.toFixed(2) + ' 0 0 cm /Im0 Do Q\n';
   obj(); str('5 0 obj\n<< /Length ' + content.length + ' >>\nstream\n' + content + 'endstream\nendobj\n');
@@ -222,88 +234,68 @@ function pdfFromJpeg(jpeg, iw, ih) {
   for (var i = 0; i < offsets.length; i++) xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
   str(xref);
   str('trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xrefAt + '\n%%EOF');
-
-  var out = new Uint8Array(length), o = 0;
-  for (var j = 0; j < parts.length; j++) { out.set(parts[j], o); o += parts[j].length; }
-  return u8ToBase64(out);
+  return new Blob(parts, { type: 'application/pdf' });
 }
 
 /* ── Message Handler ────────────────────────────────────────── */
 
+var composite = document.getElementById('composite');
+
 chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
-  if (msg.target !== 'offscreen') return false;
+  // Only extension contexts (the service worker) drive this document — never page scripts
+  if (msg.target !== 'offscreen' || sender.id !== chrome.runtime.id || sender.tab) return false;
   (async function() {
-    switch (msg.type) {
+    try {
+      switch (msg.type) {
 
-    case 'START_RECORDING':
-      sendResponse(await startRecording(msg.settings, msg.recordingId, msg.streamId));
-      break;
+      case 'START_RECORDING':
+        return sendResponse(await startRecording(msg.settings, msg.recordingId, msg.streamId));
 
-    case 'PAUSE_RECORDING':
-      if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.pause();
-      sendResponse({ success: true });
-      break;
+      case 'PAUSE_RECORDING':
+        if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.pause();
+        return sendResponse({ success: true });
 
-    case 'RESUME_RECORDING':
-      if (mediaRecorder && mediaRecorder.state === 'paused') mediaRecorder.resume();
-      sendResponse({ success: true });
-      break;
+      case 'RESUME_RECORDING':
+        if (mediaRecorder && mediaRecorder.state === 'paused') mediaRecorder.resume();
+        return sendResponse({ success: true });
 
-    case 'STOP_RECORDING':
-      sendResponse(await stopRecording(msg.recordingId));
-      break;
+      case 'STOP_RECORDING':
+        return sendResponse(await stopRecording(msg.recordingId));
 
-    case 'DOWNLOAD_FROM_IDB':
-      sendResponse(await downloadFromIDB(msg.recordingId, msg.filename));
-      break;
+      case 'DOWNLOAD_FROM_IDB':
+        return sendResponse(await downloadFromIDB(msg.recordingId, msg.filename));
 
-    case 'GET_BLOB_DATA':
-      sendResponse({ base64: await getBlobBase64(msg.recordingId) });
-      break;
+      case 'UPLOAD_DRIVE':
+        return sendResponse(await uploadToDrive(msg.token, msg.recordingId, msg.filename, msg.mimeType));
 
-    case 'MAKE_PDF':
-      try { sendResponse(await buildPdf(msg.dataUrl)); }
-      catch (e) { sendResponse({ error: e.message }); }
-      break;
+      /* Single capture (visible / area); crop is optional, in device pixels */
+      case 'SAVE_SHOT': {
+        var img = await loadImage(msg.dataUrl);
+        var r = msg.crop || { x: 0, y: 0, w: img.naturalWidth, h: img.naturalHeight };
+        composite.width = r.w; composite.height = r.h;
+        composite.getContext('2d').drawImage(img, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+        return sendResponse(await saveCanvas(composite, msg.filename, msg.format));
+      }
 
-    case 'DELETE_BLOB':
-      try { await stashDeleteBlob(msg.recordingId); await stashClearChunks(msg.recordingId); } catch (e) {}
-      sendResponse({ success: true });
-      break;
+      /* Full page: captures arrive one message each, so no single message
+         carries the whole page */
+      case 'STITCH_BEGIN':
+        composite.width = msg.width; composite.height = msg.height;
+        return sendResponse({ success: true });
 
-    case 'STITCH_SCREENSHOTS': {
-      try {
-        var c = document.getElementById('composite');
-        c.width = msg.totalWidth; c.height = msg.totalHeight;
-        var ctx = c.getContext('2d');
-        for (var i = 0; i < msg.chunks.length; i++) {
-          var img = await loadImage(msg.chunks[i].dataUrl);
-          var dy  = Math.round(msg.chunks[i].scrollY * msg.dpr);
-          var rem = msg.totalHeight - dy;
-          if (rem <= 0) break;
-          if (rem < img.naturalHeight) ctx.drawImage(img, 0, 0, img.naturalWidth, rem, 0, dy, img.naturalWidth, rem);
-          else ctx.drawImage(img, 0, dy);
-        }
-        sendResponse({ dataUrl: c.toDataURL('image/png') });
-        c.width = 0; c.height = 0;
-      } catch (e) { sendResponse({ error: e.message }); }
-      break;
-    }
+      case 'STITCH_ADD': {
+        var part = await loadImage(msg.dataUrl);
+        var rem  = composite.height - msg.dy;
+        if (rem > 0) composite.getContext('2d').drawImage(part, 0, 0, part.naturalWidth, Math.min(rem, part.naturalHeight),
+                                                           0, msg.dy, part.naturalWidth, Math.min(rem, part.naturalHeight));
+        return sendResponse({ success: true });
+      }
 
-    case 'CROP_SCREENSHOT': {
-      try {
-        var cc = document.getElementById('composite');
-        cc.width = msg.w; cc.height = msg.h;
-        var cx = cc.getContext('2d');
-        var im = await loadImage(msg.dataUrl);
-        cx.drawImage(im, msg.x, msg.y, msg.w, msg.h, 0, 0, msg.w, msg.h);
-        sendResponse({ dataUrl: cc.toDataURL('image/png') });
-        cc.width = 0; cc.height = 0;
-      } catch (e) { sendResponse({ error: e.message }); }
-      break;
-    }
-
-    default: break;
+      case 'STITCH_SAVE':
+        return sendResponse(await saveCanvas(composite, msg.filename, msg.format));
+      }
+    } catch (e) {
+      sendResponse({ error: e.message });
     }
   })();
   return true;

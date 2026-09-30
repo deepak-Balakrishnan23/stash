@@ -2,6 +2,8 @@
    Stash — Background Service Worker
    ═══════════════════════════════════════════════════════════════ */
 
+importScripts('db.js');   // stashGetBlob / stashDeleteBlob / stashSafeName
+
 var STATE = {
   isRecording: false,
   isPaused:    false,
@@ -24,8 +26,20 @@ var STATE = {
   }
 };
 
-var ALLOWED_FORMATS = ['mp4', 'webm'];
+var SETTING_VALUES = {
+  captureMode:   ['screen', 'tab', 'camera'],
+  includeMic:    [true, false],
+  includeSystemAudio: [true, false],
+  resolution:    ['720p', '1080p', '1440p', '2160p'],
+  outputFormat:  ['mp4', 'webm'],
+  saveTo:        ['local', 'cloud'],
+  captureFormat: ['png', 'pdf']
+};
 var DRIVE_MIME = { mp4: 'video/mp4', webm: 'video/webm' };
+
+// Messages a web-page context (in-page toolbar / area overlay) may send.
+// Everything else must come from an extension page.
+var PAGE_MESSAGES = ['PAUSE_RECORDING', 'RESUME_RECORDING', 'STOP_RECORDING', 'SCREENSHOT_AREA'];
 
 /* ── Offscreen Document ─────────────────────────────────────── */
 
@@ -70,8 +84,6 @@ async function loadSettings() {
     await chrome.storage.local.set({ settings: STATE.settings, formatMigratedV2: true });
   }
 
-  if (ALLOWED_FORMATS.indexOf(STATE.settings.outputFormat) === -1) STATE.settings.outputFormat = 'mp4';
-  if (!STATE.settings.saveTo) STATE.settings.saveTo = 'local';
   return STATE.settings;
 }
 
@@ -81,14 +93,13 @@ async function saveSettings(s) {
   return STATE.settings;
 }
 
+// Keep only known keys with allowed values; anything else is dropped.
 function sanitizeSettings(s) {
   var next = {};
   if (!s || typeof s !== 'object') return next;
-  ['captureMode', 'includeMic', 'includeSystemAudio', 'resolution', 'outputFormat', 'saveTo', 'captureFormat'].forEach(function(key) {
-    if (Object.prototype.hasOwnProperty.call(s, key)) next[key] = s[key];
+  Object.keys(SETTING_VALUES).forEach(function(key) {
+    if (SETTING_VALUES[key].indexOf(s[key]) !== -1) next[key] = s[key];
   });
-  if (next.outputFormat && ALLOWED_FORMATS.indexOf(next.outputFormat) === -1) next.outputFormat = 'mp4';
-  if (next.captureFormat && next.captureFormat !== 'pdf') next.captureFormat = 'png';
   return next;
 }
 
@@ -98,20 +109,30 @@ async function getRecordings() {
   return ((await chrome.storage.local.get('recordings')).recordings || []);
 }
 
-async function addRecording(meta) {
-  var recs = await getRecordings();
-  recs.unshift(meta);
-  await chrome.storage.local.set({ recordings: recs });
-  return recs;
+// All library writes go through here, one at a time, so a save and a
+// delete (or cleanup) can't overwrite each other.
+var recsQueue = Promise.resolve();
+function updateRecordings(fn) {
+  var next = recsQueue.then(async function() {
+    var recs = fn(await getRecordings());
+    await chrome.storage.local.set({ recordings: recs });
+    return recs;
+  });
+  recsQueue = next.catch(function() {});
+  return next;
+}
+
+function addRecording(meta) {
+  return updateRecordings(function(recs) { return [meta].concat(recs); });
+}
+
+async function findRecording(id) {
+  return (await getRecordings()).find(function(r) { return r.id === id; }) || null;
 }
 
 async function deleteRecording(id) {
-  var recs = (await getRecordings()).filter(function(r) { return r.id !== id; });
-  await chrome.storage.local.set({ recordings: recs });
-  try {
-    await ensureOffscreen();
-    await sendToOffscreen({ type: 'DELETE_BLOB', recordingId: id });
-  } catch (e) { /* non-fatal — cleaned up on next startup */ }
+  var recs = await updateRecordings(function(all) { return all.filter(function(r) { return r.id !== id; }); });
+  try { await stashDeleteBlob(id); } catch (e) {}
   return recs;
 }
 
@@ -122,12 +143,17 @@ async function deleteRecording(id) {
 // chrome.downloads + data:/blob: URL failures that previously produced the
 // "Check Internet connection" error and silently dropped files.
 
-async function downloadRecording(recordingId, title, format) {
-  var fmt  = ALLOWED_FORMATS.indexOf(format) !== -1 ? format : 'webm';
-  var name = (title || 'recording').replace(/[<>:"\/\\|?*]/g, '_') + '.' + fmt;
+function recordingFile(rec) {
+  var fmt = DRIVE_MIME[rec.format] ? rec.format : 'webm';
+  return { name: stashSafeName(rec.title) + '.' + fmt, mime: DRIVE_MIME[fmt] };
+}
+
+async function downloadRecording(rec) {
+  var file = recordingFile(rec);
+  var recordingId = rec.id, name = file.name;
 
   if (STATE.settings.saveTo === 'cloud') {
-    return await uploadToDrive(recordingId, name, DRIVE_MIME[fmt] || 'video/webm');
+    return await uploadToDrive(recordingId, name, file.mime);
   }
   try {
     await ensureOffscreen();
@@ -139,25 +165,23 @@ async function downloadRecording(recordingId, title, format) {
   }
 }
 
+// Chrome allows 2 captureVisibleTab calls per second; space every call out.
+var lastCapture = 0;
+async function captureTab(windowId) {
+  var wait = lastCapture + 550 - Date.now();
+  if (wait > 0) await new Promise(function(r) { setTimeout(r, wait); });
+  lastCapture = Date.now();
+  return chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+}
+
 /* ── Screenshot delivery (PNG or high-quality PDF) ──────────── */
 //
-// Screenshots always start as a PNG dataUrl (visible/stitched/cropped). When
-// the user picks PDF, the offscreen document wraps that image in a real PDF.
-// Both save straight to Downloads, matching the app's no-prompt screenshot UX.
+// The offscreen document crops/encodes and saves straight to Downloads.
 
-async function deliverShot(pngDataUrl, baseName) {
-  if (STATE.settings.captureFormat === 'pdf') {
-    await ensureOffscreen();
-    var pdf = await sendToOffscreen({ type: 'MAKE_PDF', dataUrl: pngDataUrl });
-    if (!pdf || pdf.error || !pdf.base64) return { error: (pdf && pdf.error) || 'PDF export failed' };
-    await chrome.downloads.download({
-      url: 'data:application/pdf;base64,' + pdf.base64,
-      filename: baseName + '.pdf', saveAs: false
-    });
-    return { success: true };
-  }
-  await chrome.downloads.download({ url: pngDataUrl, filename: baseName + '.png', saveAs: false });
-  return { success: true };
+async function saveShot(msg) {
+  await ensureOffscreen();
+  var r = await sendToOffscreen(Object.assign({ format: STATE.settings.captureFormat }, msg));
+  return r && r.success ? { success: true } : { error: (r && r.error) || 'Screenshot failed' };
 }
 
 /* ── Google Drive (optional) ────────────────────────────────── */
@@ -173,41 +197,14 @@ async function getDriveToken() {
   });
 }
 
+// The offscreen document holds the Blob and uploads it directly (resumable
+// upload, no base64 copy, no 64 MB message-size ceiling).
 async function uploadToDrive(recordingId, filename, mimeType) {
   try {
     var token = await getDriveToken();
-    var blob  = await sendToOffscreen({ type: 'GET_BLOB_DATA', recordingId: recordingId });
-    if (!blob || !blob.base64) throw new Error('Recording data not found');
-    var base64Data = blob.base64;
-
-    var searchRes = await fetch(
-      "https://www.googleapis.com/drive/v3/files?q=name%3D'Stash'+and+mimeType%3D'application/vnd.google-apps.folder'+and+trashed%3Dfalse&fields=files(id)",
-      { headers: { Authorization: 'Bearer ' + token } });
-    if (!searchRes.ok) throw new Error('Failed to access Google Drive');
-    var search = await searchRes.json();
-    var folderId;
-    if (search.files && search.files.length > 0) {
-      folderId = search.files[0].id;
-    } else {
-      var cf = await fetch('https://www.googleapis.com/drive/v3/files', {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'Stash', mimeType: 'application/vnd.google-apps.folder' })
-      });
-      if (!cf.ok) throw new Error('Failed to create Stash folder in Drive');
-      folderId = (await cf.json()).id;
-    }
-
-    var boundary = '---StashBoundary';
-    var body = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
-      JSON.stringify({ name: filename, mimeType: mimeType, parents: [folderId] }) +
-      '\r\n--' + boundary + '\r\nContent-Type: ' + mimeType + '\r\nContent-Transfer-Encoding: base64\r\n\r\n' +
-      base64Data + '\r\n--' + boundary + '--';
-
-    var up = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
-      { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'multipart/related; boundary=' + boundary }, body: body });
-    if (!up.ok) throw new Error('Upload to Drive failed');
-    return { success: true, file: await up.json() };
+    await ensureOffscreen();
+    var r = await sendToOffscreen({ type: 'UPLOAD_DRIVE', token: token, recordingId: recordingId, filename: filename, mimeType: mimeType });
+    return r && r.success ? r : { success: false, error: (r && r.error) || 'Upload to Drive failed' };
   } catch (e) {
     return { success: false, error: e.message };
   }
@@ -251,7 +248,7 @@ async function stopTabScreen() {
   resetState();
   broadcastState();
 
-  var saveResult = await downloadRecording(meta.id, meta.title, meta.format);
+  var saveResult = await downloadRecording(meta);
   if (saveResult && saveResult.error) return { error: saveResult.error, recording: meta, warning: sr.warning || null };
   return { success: true, recording: meta, warning: sr.warning || null, saveTo: saveTo };
 }
@@ -293,25 +290,44 @@ async function stopFromNotification() {
   }
 }
 
-function broadcastState() {
-  var message = {
+// Toolbar is injected on demand (activeTab from the popup click) instead of
+// a content script on every site.
+async function showToolbar(tabId) {
+  try {
+    await chrome.scripting.insertCSS({ target: { tabId: tabId }, files: ['content.css'] });
+    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['content.js'] });
+    await chrome.tabs.sendMessage(tabId, stateMessage());
+  } catch (e) { /* restricted page (chrome://, Web Store) — popup still controls it */ }
+}
+
+function stateMessage() {
+  return {
     target: 'popup', type: 'STATE_UPDATE',
     isRecording: STATE.isRecording, isPaused: STATE.isPaused,
     elapsed: getElapsed(), mode: STATE.mode
   };
+}
+
+function broadcastState() {
+  var message = stateMessage();
   chrome.runtime.sendMessage(message).catch(function() {});
   if (STATE.toolbarTabId) chrome.tabs.sendMessage(STATE.toolbarTabId, message).catch(function() {});
 }
 
 /* ── Message Router ─────────────────────────────────────────── */
 
+function fromExtensionPage(sender) {
+  return sender.id === chrome.runtime.id && !!sender.url && sender.url.startsWith(chrome.runtime.getURL(''));
+}
+
 chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
-  if (msg.target === 'offscreen') return false;
-  handleMessage(msg).then(sendResponse).catch(function(e) { sendResponse({ error: e.message }); });
+  if (!msg || msg.target === 'offscreen') return false;
+  if (!fromExtensionPage(sender) && PAGE_MESSAGES.indexOf(msg.type) === -1) return false;
+  handleMessage(msg, sender).then(sendResponse).catch(function(e) { sendResponse({ error: e.message }); });
   return true;
 });
 
-async function handleMessage(msg) {
+async function handleMessage(msg, sender) {
   switch (msg.type) {
 
   case 'GET_STATE':
@@ -372,7 +388,7 @@ async function handleMessage(msg) {
     chrome.action.setBadgeBackgroundColor({ color: '#e85d04' });
     armRecLimitAlarm();
     broadcastState();
-    if (STATE.toolbarTabId) chrome.tabs.sendMessage(STATE.toolbarTabId, { type: 'SHOW_TOOLBAR', elapsed: 0 }).catch(function() {});
+    if (STATE.toolbarTabId) showToolbar(STATE.toolbarTabId);
 
     return { success: true, recordingId: STATE.recordingId, mode: STATE.mode, elapsed: 0,
              actualFormat: r.actualFormat || STATE.settings.outputFormat, warning: r.warning || null };
@@ -391,6 +407,14 @@ async function handleMessage(msg) {
     armRecLimitAlarm();
     broadcastState();
     return { success: true };
+
+  case 'CAMERA_SAVED': {   // camera window finished writing its blob
+    var cm = msg.recording || {};
+    if (typeof cm.id !== 'string') return { error: 'Invalid recording' };
+    await addRecording({ id: cm.id, title: String(cm.title || 'Camera'), duration: +cm.duration || 0,
+                         format: DRIVE_MIME[cm.format] ? cm.format : 'webm', timestamp: Date.now(), size: +cm.size || 0 });
+    return { success: true };
+  }
 
   case 'CAMERA_STOPPED':
   case 'CAMERA_CANCELLED':
@@ -431,16 +455,19 @@ async function handleMessage(msg) {
     return await stopTabScreen();
   }
 
+  // Metadata comes from our own library, never from the message
   case 'DOWNLOAD_RECORDING': {
-    var dr = msg.recording || {};
-    return await downloadRecording(msg.recordingId, dr.title || 'recording', dr.format || 'webm');
+    var dr = await findRecording(msg.recordingId);
+    if (!dr) return { error: 'Recording not found' };
+    await loadSettings();
+    return await downloadRecording(dr);
   }
 
   case 'UPLOAD_TO_DRIVE': {
-    var ur = msg.recording;
-    if (!ur) return { error: 'No recording' };
-    var uf = ALLOWED_FORMATS.indexOf(ur.format) !== -1 ? ur.format : 'webm';
-    return await uploadToDrive(ur.id, (ur.title || 'recording') + '.' + uf, DRIVE_MIME[uf] || 'video/webm');
+    var ur = await findRecording(msg.recordingId);
+    if (!ur) return { error: 'Recording not found' };
+    var uf = recordingFile(ur);
+    return await uploadToDrive(ur.id, uf.name, uf.mime);
   }
 
   case 'GET_RECORDINGS':
@@ -483,8 +510,8 @@ async function handleMessage(msg) {
     var vt = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
     if (!vt) return { error: 'No tab' };
     try {
-      var vd = await chrome.tabs.captureVisibleTab(vt.windowId, { format: 'png' });
-      return await deliverShot(vd, 'Screenshot_' + Date.now());
+      var vd = await captureTab(vt.windowId);
+      return await saveShot({ type: 'SAVE_SHOT', dataUrl: vd, filename: 'Screenshot_' + Date.now() });
     } catch (e) { return { error: e.message }; }
   }
 
@@ -495,52 +522,53 @@ async function handleMessage(msg) {
     var dm = (await chrome.scripting.executeScript({
       target: { tabId: ft.id },
       func: function() {
+        // Hide the page scrollbar so it isn't baked into every captured slice
+        var de = document.documentElement;
+        de.dataset.stashSb = de.style.scrollbarWidth;
+        de.style.scrollbarWidth = 'none';
         return { sh: Math.max(document.documentElement.scrollHeight, document.body.scrollHeight),
                  vw: window.innerWidth, vh: Math.max(window.innerHeight, 1), sy: window.scrollY, dpr: window.devicePixelRatio || 1 };
       }
     }))[0].result;
-
-    var chunks = [], positions = [];
-    for (var y = 0; y < dm.sh; y += dm.vh) positions.push(y);
+    // ponytail: capped at Chrome's canvas limits (32767px tall, 268M px area);
+    // taller pages are cut off. Tile into multiple images if that matters.
+    dm.sh = Math.min(dm.sh, Math.floor(Math.min(32767, 268435456 / (dm.vw * dm.dpr)) / dm.dpr));
 
     try {
-      for (var i = 0; i < positions.length; i++) {
-        await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) { window.scrollTo(0, s); }, args: [positions[i]] });
+      await ensureOffscreen();
+      await sendToOffscreen({ type: 'STITCH_BEGIN', width: Math.round(dm.vw * dm.dpr), height: Math.round(dm.sh * dm.dpr) });
+      for (var y = 0; y < dm.sh; y += dm.vh) {
+        await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) { window.scrollTo(0, s); }, args: [y] });
         await new Promise(function(r) { setTimeout(r, 450); });
         var actualY = (await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function() { return window.scrollY; } }))[0].result;
-        chunks.push({ dataUrl: await chrome.tabs.captureVisibleTab(ft.windowId, { format: 'png' }), scrollY: actualY });
+        var part = await captureTab(ft.windowId);
+        var ar = await sendToOffscreen({ type: 'STITCH_ADD', dataUrl: part, dy: Math.round(actualY * dm.dpr) });
+        if (!ar || ar.error) throw new Error((ar && ar.error) || 'Stitch failed');
       }
-      await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) { window.scrollTo(0, s); }, args: [dm.sy] });
-
-      if (chunks.length === 1) {
-        return await deliverShot(chunks[0].dataUrl, 'Screenshot_Full_' + Date.now());
-      }
-      await ensureOffscreen();
-      var st2 = await sendToOffscreen({ type: 'STITCH_SCREENSHOTS', chunks: chunks,
-        totalWidth: dm.vw * dm.dpr, totalHeight: dm.sh * dm.dpr, dpr: dm.dpr });
-      if (st2 && st2.dataUrl) {
-        return await deliverShot(st2.dataUrl, 'Screenshot_Full_' + Date.now());
-      }
-      return { error: 'Stitch failed' };
-    } catch (e) { return { error: e.message }; }
+      await restoreScroll();
+      return await saveShot({ type: 'STITCH_SAVE', filename: 'Screenshot_Full_' + Date.now() });
+    } catch (e) { await restoreScroll(); return { error: e.message }; }
+    function restoreScroll() {
+      return chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) {
+        var de = document.documentElement;
+        de.style.scrollbarWidth = de.dataset.stashSb || ''; delete de.dataset.stashSb;
+        window.scrollTo(0, s);
+      }, args: [dm.sy] }).catch(function() {});
+    }
   }
 
   case 'SCREENSHOT_AREA': {
     await loadSettings();
-    var at2 = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+    var at2 = sender.tab;
     if (!at2) return { error: 'No tab' };
-    var rect = msg.rect || {}, dpr = msg.dpr || 1;
-    if (typeof rect.x !== 'number' || typeof rect.y !== 'number' || typeof rect.w !== 'number' || typeof rect.h !== 'number' || rect.w <= 0 || rect.h <= 0)
+    var rect = msg.rect || {}, dpr = msg.dpr;
+    var nums = [rect.x, rect.y, rect.w, rect.h, dpr];
+    if (!nums.every(Number.isFinite) || rect.w <= 0 || rect.h <= 0 || dpr <= 0 || dpr > 8)
       return { error: 'Invalid selection' };
     try {
-      var fc = await chrome.tabs.captureVisibleTab(at2.windowId, { format: 'png' });
-      await ensureOffscreen();
-      var cr = await sendToOffscreen({ type: 'CROP_SCREENSHOT', dataUrl: fc,
-        x: Math.round(rect.x * dpr), y: Math.round(rect.y * dpr), w: Math.round(rect.w * dpr), h: Math.round(rect.h * dpr) });
-      if (cr && cr.dataUrl) {
-        return await deliverShot(cr.dataUrl, 'Screenshot_Area_' + Date.now());
-      }
-      return { error: 'Crop failed' };
+      var fc = await captureTab(at2.windowId);
+      return await saveShot({ type: 'SAVE_SHOT', dataUrl: fc, filename: 'Screenshot_Area_' + Date.now(),
+        crop: { x: Math.round(rect.x * dpr), y: Math.round(rect.y * dpr), w: Math.round(rect.w * dpr), h: Math.round(rect.h * dpr) } });
     } catch (e) { return { error: e.message }; }
   }
 
@@ -556,22 +584,25 @@ chrome.windows.onRemoved.addListener(function(windowId) {
 });
 
 async function cleanupOldRecordings() {
-  var CUT  = Date.now() - (3 * 86400000);
-  var recs = await getRecordings();
-  var stale = recs.filter(function(r) { return r.timestamp && r.timestamp < CUT; });
-  if (stale.length === 0) return;
-  try {
-    await ensureOffscreen();
-    for (var i = 0; i < stale.length; i++) await sendToOffscreen({ type: 'DELETE_BLOB', recordingId: stale[i].id });
-  } catch (e) {}
-  var kept = recs.filter(function(r) { return !(r.timestamp && r.timestamp < CUT); });
-  await chrome.storage.local.set({ recordings: kept });
+  var CUT = Date.now() - (3 * 86400000);
+  var stale = function(r) { return r.timestamp && r.timestamp < CUT; };
+  var old = (await getRecordings()).filter(stale);
+  if (old.length === 0) return;
+  await updateRecordings(function(recs) { return recs.filter(function(r) { return !stale(r); }); });
+  for (var i = 0; i < old.length; i++) { try { await stashDeleteBlob(old[i].id); } catch (e) {} }
 }
 
 chrome.runtime.onInstalled.addListener(async function() {
   await loadSettings();
   chrome.action.setBadgeText({ text: '' });
   chrome.alarms.create('dailyCleanup', { periodInMinutes: 1440 });
+});
+
+// Page reloads/navigations wipe the toolbar; put it back. Chrome keeps our
+// activeTab access across same-origin navigations only, so on a new site the
+// injection fails quietly and the popup remains the control surface.
+chrome.tabs.onUpdated.addListener(function(tabId, info) {
+  if (info.status === 'complete' && STATE.isRecording && tabId === STATE.toolbarTabId) showToolbar(tabId);
 });
 
 chrome.runtime.onStartup.addListener(function() { cleanupOldRecordings(); });
@@ -590,11 +621,4 @@ chrome.notifications.onButtonClicked.addListener(function(id, btnIdx) {
 
 chrome.notifications.onClicked.addListener(function(id) {
   if (id === REC_LIMIT_NOTIF) chrome.notifications.clear(REC_LIMIT_NOTIF);
-});
-
-chrome.runtime.onConnect.addListener(function(port) {
-  if (port.name === 'keepAlive') {
-    var iv = setInterval(function() { try { port.postMessage({ ping: 1 }); } catch (e) {} }, 25000);
-    port.onDisconnect.addListener(function() { clearInterval(iv); });
-  }
 });

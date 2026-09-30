@@ -19,7 +19,7 @@ var recording = false, paused = false;
 var startTs = 0, pausedMs = 0, pauseStart = 0, timerIv = null;
 var output = { format: 'webm', mimeType: 'video/webm', warning: null };
 var ctx = { recordingId: null, settings: {} };
-var notifiedStop = false;
+var notifiedStop = false, keepAliveIv = null;
 
 /* ── Init: get settings + the recordingId reserved by background ─ */
 
@@ -85,6 +85,8 @@ function start() {
   startTimer();
 
   chrome.runtime.sendMessage({ type: 'CAMERA_STARTED' });
+  // Keep the service worker (badge, long-recording alarm) alive while recording
+  keepAliveIv = setInterval(function() { chrome.runtime.sendMessage({ type: 'PING' }).catch(function() {}); }, 20000);
   if (output.warning) setStatus(output.warning, 'rec');
 }
 
@@ -92,7 +94,7 @@ function pause() {
   if (!recorder || recorder.state !== 'recording') return;
   recorder.pause(); paused = true; pauseStart = Date.now();
   els.badge.classList.add('paused'); els.badgeLbl.textContent = 'PAUSED';
-  els.pause.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+  els.pause.innerHTML = stashPauseIcon(true);
   clearInterval(timerIv);
 }
 
@@ -100,7 +102,7 @@ function resume() {
   if (!recorder || recorder.state !== 'paused') return;
   recorder.resume(); paused = false; pausedMs += Date.now() - pauseStart;
   els.badge.classList.remove('paused'); els.badgeLbl.textContent = 'REC';
-  els.pause.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+  els.pause.innerHTML = stashPauseIcon(false);
   startTimer();
 }
 
@@ -115,6 +117,7 @@ function stop() {
 
 async function finalize() {
   recording = false;
+  clearInterval(keepAliveIv);
   var duration = Date.now() - startTs - pausedMs;
   var blob = new Blob(chunks, { type: output.mimeType });
   if (stream) stream.getTracks().forEach(function(t) { t.stop(); });
@@ -127,11 +130,11 @@ async function finalize() {
 
   try {
     await stashStoreBlob(ctx.recordingId, blob);
-    await addToLibrary(meta);
+    await chrome.runtime.sendMessage({ type: 'CAMERA_SAVED', recording: meta });
 
     if (ctx.settings.saveTo === 'cloud') {
       setStatus('Uploading to Drive…', 'ready');
-      var up = await chrome.runtime.sendMessage({ type: 'UPLOAD_TO_DRIVE', recording: meta });
+      var up = await chrome.runtime.sendMessage({ type: 'UPLOAD_TO_DRIVE', recordingId: meta.id });
       setStatus(up && up.success ? 'Uploaded ✓' : 'Drive upload failed', up && up.success ? 'ready' : 'err');
     } else {
       stashDownloadBlob(blob, stashSafeName(title) + '.' + output.format);
@@ -145,13 +148,6 @@ async function finalize() {
   chrome.runtime.sendMessage({ type: 'CAMERA_STOPPED' });
   els.badge.classList.add('hidden');
   setTimeout(function() { window.close(); }, 1400);
-}
-
-async function addToLibrary(meta) {
-  var data = await chrome.storage.local.get('recordings');
-  var recs = data.recordings || [];
-  recs.unshift(meta);
-  await chrome.storage.local.set({ recordings: recs });
 }
 
 function cancelAndClose() {
@@ -169,11 +165,7 @@ function startTimer() {
   timerIv = setInterval(tick, 250);
 }
 function tick() {
-  var ms = paused ? (pauseStart - startTs - pausedMs) : (Date.now() - startTs - pausedMs);
-  var s = Math.floor(Math.max(0, ms) / 1000), sec = s % 60, min = Math.floor(s / 60) % 60, hr = Math.floor(s / 3600);
-  els.timer.textContent = hr > 0
-    ? hr + ':' + String(min).padStart(2, '0') + ':' + String(sec).padStart(2, '0')
-    : String(min).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
+  els.timer.textContent = stashFmtTime(paused ? (pauseStart - startTs - pausedMs) : (Date.now() - startTs - pausedMs));
 }
 function setStatus(text, cls) {
   els.status.textContent = text;

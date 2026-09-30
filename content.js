@@ -1,29 +1,21 @@
-/* Stash v2 — Content Script: Recording Toolbar */
+/* Stash v2 — Recording Toolbar (injected on demand by background.js;
+   may run more than once per page, so no initializers on shared vars.
+   Not named `toolbar`: that's a built-in window property, always truthy) */
 
-var toolbar = null, timerEl = null, recDot = null, timerIv = null;
-var elSync = 0, syncT = 0, paused = false;
+var bar, timerEl, recDot, timerIv, elSync, syncT, paused;
+var PAUSE_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+var PLAY_SVG  = '<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
 
-function createToolbar(elapsed) {
-  if (toolbar) {
-    // Already shown — just re-sync the timer
-    if (elapsed > 0) { elSync = elapsed; syncT = Date.now(); if (timerEl) timerEl.textContent = fmt(elapsed); }
-    return;
-  }
-  elSync = elapsed > 0 ? elapsed : 0;
-  syncT  = Date.now();
+function createToolbar() {
+  bar = document.createElement('div');
+  bar.id = 'stash-toolbar';
 
-  toolbar = document.createElement('div');
-  toolbar.id = 'stash-toolbar';
-
-  // Build with textContent/createElement where possible to avoid innerHTML on dynamic data.
-  // Static SVG markup is safe here (no user data interpolated).
-  toolbar.innerHTML =
+  // Static markup only — no dynamic data interpolated.
+  bar.innerHTML =
     '<div class="ll-rec-dot"></div>' +
-    '<div class="ll-timer">' + fmt(elSync) + '</div>' +
+    '<div class="ll-timer">00:00</div>' +
     '<div class="ll-divider"></div>' +
-    '<button class="ll-btn ll-pause" title="Pause">' +
-      '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>' +
-    '</button>' +
+    '<button class="ll-btn ll-pause" title="Pause">' + PAUSE_SVG + '</button>' +
     '<button class="ll-btn ll-stop" title="Stop">' +
       '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>' +
     '</button>' +
@@ -33,34 +25,44 @@ function createToolbar(elapsed) {
       'STASH' +
     '</span>';
 
-  document.body.appendChild(toolbar);
-  timerEl = toolbar.querySelector('.ll-timer');
-  recDot  = toolbar.querySelector('.ll-rec-dot');
-  toolbar.querySelector('.ll-pause').onclick = doPause;
-  toolbar.querySelector('.ll-stop').onclick  = doStop;
-  makeDrag(toolbar);
+  document.body.appendChild(bar);
+  timerEl = bar.querySelector('.ll-timer');
+  recDot  = bar.querySelector('.ll-rec-dot');
+  // isTrusted: page scripts can't click these for the user
+  bar.querySelector('.ll-pause').onclick = function(e) { if (e.isTrusted) doPause(); };
+  bar.querySelector('.ll-stop').onclick  = function(e) { if (e.isTrusted) doStop(); };
+  makeDrag(bar);
 
+  var t = bar;
   requestAnimationFrame(function() {
-    requestAnimationFrame(function() { toolbar.classList.add('visible'); });
+    requestAnimationFrame(function() { t.classList.add('visible'); });
   });
-  startTm();
-}
-
-function removeToolbar() {
-  if (!toolbar) return;
-  clearInterval(timerIv);
-  toolbar.classList.remove('visible');
-  var r = toolbar;
-  setTimeout(function() { if (r && r.parentNode) r.parentNode.removeChild(r); }, 400);
-  toolbar = timerEl = recDot = null;
-  paused  = false;
-}
-
-function getEl() { return paused ? elSync : elSync + (Date.now() - syncT); }
-function startTm() {
   clearInterval(timerIv);
   timerIv = setInterval(function() { if (timerEl && !paused) timerEl.textContent = fmt(getEl()); }, 250);
 }
+
+function removeToolbar() {
+  if (!bar) return;
+  clearInterval(timerIv);
+  bar.classList.remove('visible');
+  var r = bar;
+  setTimeout(function() { if (r.parentNode) r.parentNode.removeChild(r); }, 400);
+  bar = timerEl = recDot = null;
+  paused  = false;
+}
+
+// Single place that applies elapsed time + paused state to the bar
+function sync(elapsed, isPaused) {
+  elSync = Math.max(0, elapsed || 0); syncT = Date.now(); paused = !!isPaused;
+  if (!bar) return;
+  recDot.classList.toggle('paused', paused);
+  var b = bar.querySelector('.ll-pause');
+  b.innerHTML = paused ? PLAY_SVG : PAUSE_SVG;
+  b.title = paused ? 'Resume' : 'Pause';
+  timerEl.textContent = fmt(getEl());
+}
+
+function getEl() { return paused ? elSync : elSync + (Date.now() - syncT); }
 function fmt(ms) {
   var s   = Math.floor(Math.max(0, ms) / 1000);
   var sec = s % 60, min = Math.floor(s / 60) % 60, hr = Math.floor(s / 3600);
@@ -69,19 +71,9 @@ function fmt(ms) {
 }
 
 function doPause() {
-  if (!toolbar) return;
-  var b = toolbar.querySelector('.ll-pause');
-  if (paused) {
-    elSync = getEl(); syncT = Date.now(); paused = false;
-    recDot.classList.remove('paused');
-    b.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
-    chrome.runtime.sendMessage({ target: 'background', type: 'RESUME_RECORDING' });
-  } else {
-    elSync = getEl(); syncT = Date.now(); paused = true;
-    recDot.classList.add('paused');
-    b.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
-    chrome.runtime.sendMessage({ target: 'background', type: 'PAUSE_RECORDING' });
-  }
+  if (!bar) return;
+  sync(getEl(), !paused);
+  chrome.runtime.sendMessage({ target: 'background', type: paused ? 'PAUSE_RECORDING' : 'RESUME_RECORDING' });
 }
 
 function doStop() {
@@ -89,61 +81,38 @@ function doStop() {
   removeToolbar();
 }
 
+// Document listeners exist only while a drag is in progress
 function makeDrag(el) {
-  var drag = false, ox = 0, oy = 0;
-  el.addEventListener('mousedown', function(e) {
-    if (e.target.closest('.ll-btn')) return;
-    drag = true;
-    var r = el.getBoundingClientRect();
-    ox = e.clientX - r.left; oy = e.clientY - r.top;
-    el.classList.add('dragging'); e.preventDefault();
-  });
-  document.addEventListener('mousemove', function(e) {
-    if (!drag) return;
+  var ox = 0, oy = 0;
+  function move(e) {
     el.style.left      = (e.clientX - ox) + 'px';
     el.style.right     = 'auto';
     el.style.bottom    = 'auto';
     el.style.top       = (e.clientY - oy) + 'px';
     el.style.transform = 'none';
-  });
-  document.addEventListener('mouseup', function() {
-    if (drag) { drag = false; el.classList.remove('dragging'); }
+  }
+  function up() {
+    el.classList.remove('dragging');
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+  }
+  el.addEventListener('mousedown', function(e) {
+    if (e.target.closest('.ll-btn')) return;
+    var r = el.getBoundingClientRect();
+    ox = e.clientX - r.left; oy = e.clientY - r.top;
+    el.classList.add('dragging'); e.preventDefault();
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
   });
 }
 
-chrome.runtime.onMessage.addListener(function(m, s, respond) {
-  switch (m.type) {
-
-  case 'SHOW_TOOLBAR':
-    // elapsed is now passed directly in the message — no extra GET_STATE round-trip needed
-    createToolbar(m.elapsed || 0);
-    respond({ success: true });
-    break;
-
-  case 'HIDE_TOOLBAR':
-    removeToolbar();
-    respond({ success: true });
-    break;
-
-  case 'STATE_UPDATE':
-    if (m.isRecording && !toolbar) {
-      createToolbar(m.elapsed || 0);
-    } else if (m.isRecording && toolbar) {
-      elSync  = typeof m.elapsed === 'number' ? m.elapsed : elSync;
-      syncT   = Date.now();
-      paused  = !!m.isPaused;
-      if (recDot) recDot.classList.toggle('paused', paused);
-      var pb = toolbar.querySelector('.ll-pause');
-      if (pb) {
-        pb.innerHTML = paused
-          ? '<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>'
-          : '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
-      }
-      if (timerEl) timerEl.textContent = fmt(getEl());
-    } else if (!m.isRecording && toolbar) {
-      removeToolbar();
+if (!window.stashToolbarListening) {
+  window.stashToolbarListening = true;
+  chrome.runtime.onMessage.addListener(function(m) {
+    if (m.type === 'HIDE_TOOLBAR' || (m.type === 'STATE_UPDATE' && !m.isRecording)) removeToolbar();
+    else if (m.type === 'STATE_UPDATE') {
+      if (!bar) createToolbar();
+      sync(m.elapsed, m.isPaused);
     }
-    break;
-  }
-  return true;
-});
+  });
+}
