@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Stash</title>
+  <link rel="stylesheet" href="draw.css">
+  <link rel="stylesheet" href="view.css">
+</head>
+<body>
+  <header>
+    <span class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="url(#g)"/><circle cx="12" cy="12" r="4.4" fill="#fff"/><defs><linearGradient id="g" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse"><stop stop-color="#6E56F0"/><stop offset="1" stop-color="#5B6EF5"/></linearGradient></defs></svg><span id="title">Stash</span></span>
+    <div id="tools" class="stash-tools" role="toolbar" aria-label="Annotation tools" hidden></div>
+    <div class="actions" id="actions" hidden>
+      <button id="copy" class="btn">Copy</button>
+      <button id="pdf" class="btn">PDF</button>
+      <button id="save" class="btn main">Download</button>
+    </div>
+  </header>
+  <main id="stage"><p id="msg">Loading…</p></main>
+  <div id="note" role="status" aria-live="polite"></div>
+  <script src="db.js"></script>
+  <script src="draw.js"></script>
+  <script src="view.js"></script>
+</body>
+</html>

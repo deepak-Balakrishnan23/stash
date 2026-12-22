@@ -116,6 +116,19 @@
         </button>
       </div>
 
+      <div class="toggles" id="page-extras">
+        <button class="switch-pill off" id="opt-webcam" aria-label="Webcam bubble" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="9" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+          <span class="switch-lbl">Webcam</span>
+          <span class="switch" aria-hidden="true"><span class="knob"></span></span>
+        </button>
+        <button class="switch-pill off" id="opt-clicks" aria-label="Highlight clicks" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9l5 12 2-5 5-2z"/><path d="M7 2v3M2 7h3M3.5 3.5l2 2"/></svg>
+          <span class="switch-lbl">Clicks</span>
+          <span class="switch" aria-hidden="true"><span class="knob"></span></span>
+        </button>
+      </div>
+
       <div class="action-zone">
         <button class="primary" id="btn-record" aria-label="Start recording">
           <span class="primary-dot" aria-hidden="true"></span>
@@ -131,6 +144,17 @@
     <!-- CAPTURE PANEL -->
     <div class="panel" id="p-capture" role="tabpanel">
       <div class="field">
+        <button class="select" id="opt-after" aria-haspopup="listbox" aria-label="After capture">
+          <span class="select-lead">Then</span>
+          <span class="select-val" id="lbl-after">Open editor</span>
+          <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <div class="dd hidden" id="dd-after" role="listbox">
+          <button class="dd-item active" data-v="editor" role="option">Open editor</button>
+          <button class="dd-item" data-v="save" role="option">Save to Downloads</button>
+        </div>
+      </div>
+      <div class="field hidden" id="ss-format-field">
         <button class="select" id="opt-ss-format" aria-haspopup="listbox" aria-label="Screenshot format">
           <span class="select-lead">Save as</span>
           <span class="select-val" id="lbl-ss-format">PNG</span>
@@ -156,7 +180,7 @@
         <span class="shot-txt"><span class="shot-title">Selected Region</span><span class="shot-sub">Drag to pick an area</span></span>
         <svg class="shot-go" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
       </button>
-      <p class="hint">Screenshots save straight to your Downloads.</p>
+      <p class="hint">Every screenshot is also kept in your Library.</p>
     </div>
   </div>
 
@@ -167,10 +191,11 @@
       <h2>Library</h2>
       <span class="badge" id="rec-count">0</span>
     </div>
+    <p class="hint" id="lib-hint"></p>
     <div class="lib-list" id="lib-list" role="list">
       <div class="empty" id="empty-state">
         <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.3" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
-        <p>No recordings yet</p>
+        <p>Nothing here yet</p>
       </div>
     </div>
   </div>
@@ -183,6 +208,33 @@
     </div>
     <div class="set-body">
       <div class="set-grp">
+        <div class="set-lbl">Recording</div>
+        <button class="switch-pill" id="opt-countdown" aria-label="Countdown before recording" aria-pressed="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2M9 2h6"/></svg>
+          <span class="switch-lbl">3-2-1 countdown</span>
+          <span class="switch" aria-hidden="true"><span class="knob"></span></span>
+        </button>
+        <div class="field">
+          <button class="select" id="opt-keep" aria-haspopup="listbox" aria-label="Keep Library items for">
+            <span class="select-lead">Keep Library items</span>
+            <span class="select-val" id="lbl-keep">30 days</span>
+            <svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="dd hidden" id="dd-keep" role="listbox">
+            <button class="dd-item" data-v="3" role="option">3 days</button>
+            <button class="dd-item active" data-v="30" role="option">30 days</button>
+            <button class="dd-item" data-v="0" role="option">Forever</button>
+          </div>
+        </div>
+      </div>
+      <div class="set-div"></div>
+      <div class="set-grp">
+        <div class="set-lbl">Shortcuts</div>
+        <dl class="keys" id="keys"></dl>
+        <button class="link-btn" id="btn-keys">Change shortcuts</button>
+      </div>
+      <div class="set-div"></div>
+      <div class="set-grp">
         <div class="set-lbl">Google Drive</div>
         <button class="text-btn" id="btn-drive-auth" aria-label="Connect Google Drive">Connect Google Drive</button>
         <p class="set-hint">Optional. Connect to save recordings to a Stash folder in your Drive.</p>
@@ -190,7 +242,7 @@
       <div class="set-div"></div>
       <div class="set-grp">
         <div class="set-lbl">About</div>
-        <p class="set-hint">Stash v2.1.0 · Open Source · Free · Offline.<br>Your recordings never leave your device unless you choose Drive.</p>
+        <p class="set-hint">Stash <span id="version"></span> · Open Source · Free · Offline.<br>Your recordings never leave your device unless you choose Drive.</p>
       </div>
     </div>
   </div>

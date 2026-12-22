@@ -3,14 +3,18 @@
    Persistence + codec helpers come from ../db.js (stash* globals).
    ═══════════════════════════════════════════════════════════════ */
 
-var mediaRecorder = null, displayStream = null, mixedStream = null, audioContext = null;
+var mediaRecorder = null, displayStream = null, micStream = null, mixedStream = null, audioContext = null;
 var recordedChunks = [], keepAliveIv = null;
 var currentOutput = { format: 'webm', mimeType: 'video/webm', warning: null };
 
 /* ── Recording Engine ───────────────────────────────────────── */
 
-async function startRecording(settings, rid, streamId) {
+// Gets every stream ready; beginRecording() starts the recorder after the countdown
+async function startRecording(settings, streamId) {
   try {
+    // Service worker holds recording state and idles out after 30s without
+    // events, so ping it from the screen picker until the recording ends.
+    keepAliveIv = setInterval(function() { chrome.runtime.sendMessage({ target: 'background', type: 'PING' }).catch(function() {}); }, 20000);
     recordedChunks     = [];
     currentOutput      = stashPickMime(settings.outputFormat);
 
@@ -20,7 +24,7 @@ async function startRecording(settings, rid, streamId) {
     // 1. Acquire the video stream
     if (isTabCapture) {
       displayStream = await navigator.mediaDevices.getUserMedia({
-        audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } },
+        audio: !!settings.includeSystemAudio && { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } },
         // Tab capture is capped by the tab's own pixel size, but request the
         // target ceiling so higher tiers (1440p/4K) aren't downscaled needlessly.
         video: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId,
@@ -56,10 +60,10 @@ async function startRecording(settings, rid, streamId) {
 
     if (settings.includeMic) {
       try {
-        var mic = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-        audioContext.createMediaStreamSource(mic).connect(dest);
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        audioContext.createMediaStreamSource(micStream).connect(dest);
         hasAudio = true;
-      } catch (e) { /* mic unavailable — continue silently */ }
+      } catch (e) { currentOutput.warning = 'Recording without your microphone: Chrome can’t access it.'; }
     }
 
     if (hasAudio) Array.from(dest.stream.getAudioTracks()).forEach(function(t) { tracks.push(t); });
@@ -80,10 +84,6 @@ async function startRecording(settings, rid, streamId) {
       chrome.runtime.sendMessage({ target: 'background', type: 'STOP_RECORDING' });
     });
 
-    mediaRecorder.start(1000);
-    // Service worker holds recording state and idles out after 30s without
-    // events, so ping it for as long as we record.
-    keepAliveIv = setInterval(function() { chrome.runtime.sendMessage({ target: 'background', type: 'PING' }).catch(function() {}); }, 20000);
     return { success: true, actualFormat: currentOutput.format, warning: currentOutput.warning };
   } catch (e) {
     cleanup();
@@ -91,14 +91,35 @@ async function startRecording(settings, rid, streamId) {
   }
 }
 
-function stopRecording(rid) {
+function beginRecording() {
+  if (!mediaRecorder || displayStream.getVideoTracks()[0].readyState === 'ended') {
+    cleanup();
+    return { error: 'Sharing ended before the recording started' };
+  }
+  mediaRecorder.start(1000);
+  return { success: true };
+}
+
+// Current frame, for the Library list. A still tab may not deliver one, so don't wait long.
+async function grabThumb() {
+  try {
+    var frame = await Promise.race([
+      new ImageCapture(displayStream.getVideoTracks()[0]).grabFrame(),
+      new Promise(function(ok) { setTimeout(ok, 500); })
+    ]);
+    return frame ? stashThumb(frame, frame.width, frame.height) : '';
+  } catch (e) { return ''; }
+}
+
+async function stopRecording(rid) {
+  var thumb = displayStream ? await grabThumb() : '';
   return new Promise(function(resolve) {
     if (!mediaRecorder || mediaRecorder.state === 'inactive') { resolve({ error: 'Recorder inactive' }); return; }
     mediaRecorder.onstop = async function() {
       try {
         var blob = new Blob(recordedChunks, { type: currentOutput.mimeType });
         await stashStoreBlob(rid, blob);
-        var out = { success: true, size: blob.size, actualFormat: currentOutput.format, warning: currentOutput.warning };
+        var out = { success: true, size: blob.size, thumb: thumb, actualFormat: currentOutput.format, warning: currentOutput.warning };
         cleanup();
         resolve(out);
       } catch (e) {
@@ -111,8 +132,8 @@ function stopRecording(rid) {
 }
 
 function cleanup() {
-  [displayStream, mixedStream].forEach(function(s) { if (s) s.getTracks().forEach(function(t) { t.stop(); }); });
-  displayStream = mixedStream = null;
+  [displayStream, micStream, mixedStream].forEach(function(s) { if (s) s.getTracks().forEach(function(t) { t.stop(); }); });
+  displayStream = micStream = mixedStream = null;
   if (audioContext) { audioContext.close().catch(function() {}); audioContext = null; }
   clearInterval(keepAliveIv);
   mediaRecorder  = null;
@@ -186,55 +207,16 @@ function loadImage(url) {
   });
 }
 
-/* ── PDF export (high-quality single-image PDF) ─────────────── */
-
-/* Save the composite canvas as PNG, or as a PDF that embeds the image at
-   full resolution. PDF page is fit to A4 width so it opens/prints cleanly,
-   but zooming in stays sharp. Everything is saved from here, so screenshots
-   never travel back over messaging and need no `downloads` permission. */
-async function saveCanvas(c, filename, format) {
-  var toBlob = function(type, q) { return new Promise(function(ok) { c.toBlob(ok, type, q); }); };
-  var blob;
-  if (format === 'pdf') {
-    var ctx = c.getContext('2d');
-    ctx.globalCompositeOperation = 'destination-over';   // flatten transparency on white
-    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
-    var jpeg = await toBlob('image/jpeg', 0.98);          // visually lossless, keeps size sane
-    blob = jpeg && pdfFromJpeg(jpeg, c.width, c.height);
-  } else {
-    blob = await toBlob('image/png');
-  }
+/* Every screenshot goes to the Library; it is also downloaded when the user
+   chose to skip the editor. Saved from here, so images never travel back over
+   messaging and need no `downloads` permission. */
+async function finishShot(c, msg) {
+  var png = await stashCanvasBlob(c, 'png');
+  var out = { success: true, size: png.size, thumb: stashThumb(c, c.width, c.height) };
+  if (msg.download) stashDownloadBlob(msg.download === 'pdf' ? await stashCanvasBlob(c, 'pdf') : png, msg.filename + '.' + msg.download);
   c.width = 0; c.height = 0;
-  if (!blob) throw new Error('Screenshot export failed');
-  stashDownloadBlob(blob, filename + '.' + (format === 'pdf' ? 'pdf' : 'png'));
-  return { success: true };
-}
-
-function pdfFromJpeg(jpeg, iw, ih) {
-  var pageW = 595.28;              // A4 width in points
-  var pageH = pageW * ih / iw;     // one tall page, aspect preserved
-  var parts = [], offsets = [], length = 0;
-  function str(s) { parts.push(s); length += s.length; }  // all ASCII: chars == bytes
-  function obj()  { offsets.push(length); }
-
-  str('%PDF-1.4\n');
-  obj(); str('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
-  obj(); str('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
-  obj(); str('3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pageW.toFixed(2) + ' ' + pageH.toFixed(2) +
-             '] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n');
-  obj(); str('4 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + iw + ' /Height ' + ih +
-             ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpeg.size + ' >>\nstream\n');
-  parts.push(jpeg); length += jpeg.size;
-  str('\nendstream\nendobj\n');
-  var content = 'q ' + pageW.toFixed(2) + ' 0 0 ' + pageH.toFixed(2) + ' 0 0 cm /Im0 Do Q\n';
-  obj(); str('5 0 obj\n<< /Length ' + content.length + ' >>\nstream\n' + content + 'endstream\nendobj\n');
-
-  var xrefAt = length;
-  var xref = 'xref\n0 6\n0000000000 65535 f \n';
-  for (var i = 0; i < offsets.length; i++) xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
-  str(xref);
-  str('trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xrefAt + '\n%%EOF');
-  return new Blob(parts, { type: 'application/pdf' });
+  await stashStoreBlob(msg.id, png);
+  return out;
 }
 
 /* ── Message Handler ────────────────────────────────────────── */
@@ -249,7 +231,16 @@ chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
       switch (msg.type) {
 
       case 'START_RECORDING':
-        return sendResponse(await startRecording(msg.settings, msg.recordingId, msg.streamId));
+        return sendResponse(await startRecording(msg.settings, msg.streamId));
+
+      case 'BEGIN_RECORDING':
+        return sendResponse(beginRecording());
+
+      case 'MEDIA_PERMS': {
+        var mic = await navigator.permissions.query({ name: 'microphone' });
+        var cam = await navigator.permissions.query({ name: 'camera' });
+        return sendResponse({ microphone: mic.state, camera: cam.state });
+      }
 
       case 'PAUSE_RECORDING':
         if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.pause();
@@ -274,7 +265,7 @@ chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
         var r = msg.crop || { x: 0, y: 0, w: img.naturalWidth, h: img.naturalHeight };
         composite.width = r.w; composite.height = r.h;
         composite.getContext('2d').drawImage(img, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
-        return sendResponse(await saveCanvas(composite, msg.filename, msg.format));
+        return sendResponse(await finishShot(composite, msg));
       }
 
       /* Full page: captures arrive one message each, so no single message
@@ -292,7 +283,7 @@ chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
       }
 
       case 'STITCH_SAVE':
-        return sendResponse(await saveCanvas(composite, msg.filename, msg.format));
+        return sendResponse(await finishShot(composite, msg));
       }
     } catch (e) {
       sendResponse({ error: e.message });

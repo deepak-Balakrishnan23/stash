@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Stash Screen Recorder & Screenshot",
   "short_name": "Stash",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Record. Screenshot. Stash. A free, offline screen recorder that keeps everything on your device.",
   "icons": {
     "16": "icons/icon16.png",
@@ -40,6 +40,30 @@
       "https://www.googleapis.com/auth/drive.file"
     ]
   },
+  "commands": {
+    "toggle-recording": {
+      "suggested_key": { "default": "Alt+Shift+R" },
+      "description": "Start or stop recording"
+    },
+    "shot-visible": {
+      "suggested_key": { "default": "Alt+Shift+V" },
+      "description": "Screenshot: visible area"
+    },
+    "shot-full": {
+      "suggested_key": { "default": "Alt+Shift+F" },
+      "description": "Screenshot: full page"
+    },
+    "shot-area": {
+      "suggested_key": { "default": "Alt+Shift+A" },
+      "description": "Screenshot: selected region"
+    }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["bubble.html"],
+      "matches": ["<all_urls>"]
+    }
+  ],
   "background": {
     "service_worker": "background.js"
   }

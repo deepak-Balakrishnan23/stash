@@ -120,12 +120,13 @@ async function finalize() {
   clearInterval(keepAliveIv);
   var duration = Date.now() - startTs - pausedMs;
   var blob = new Blob(chunks, { type: output.mimeType });
+  var thumb = stashThumb(els.video, els.video.videoWidth, els.video.videoHeight);
   if (stream) stream.getTracks().forEach(function(t) { t.stop(); });
 
   var title = 'Camera ' + new Date().toLocaleString();
   var meta  = {
     id: ctx.recordingId, title: title, duration: Math.max(0, duration),
-    format: output.format, timestamp: Date.now(), size: blob.size
+    format: output.format, timestamp: Date.now(), size: blob.size, thumb: thumb
   };
 
   try {

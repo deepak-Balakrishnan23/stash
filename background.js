@@ -22,7 +22,12 @@ var STATE = {
     resolution: '1080p',
     outputFormat: 'mp4',   // MP4 is the default output
     saveTo: 'local',
-    captureFormat: 'png'   // screenshot output: 'png' | 'pdf'
+    captureFormat: 'png',  // direct-save screenshot output: 'png' | 'pdf'
+    afterShot: 'editor',   // 'editor' | 'save' (straight to Downloads)
+    webcam: false,         // webcam bubble in the recorded tab
+    clickFx: false,        // highlight clicks in the recorded tab
+    countdown: true,
+    keepDays: '30'         // Library retention; '0' keeps everything
   }
 };
 
@@ -33,7 +38,12 @@ var SETTING_VALUES = {
   resolution:    ['720p', '1080p', '1440p', '2160p'],
   outputFormat:  ['mp4', 'webm'],
   saveTo:        ['local', 'cloud'],
-  captureFormat: ['png', 'pdf']
+  captureFormat: ['png', 'pdf'],
+  afterShot:     ['editor', 'save'],
+  webcam:        [true, false],
+  clickFx:       [true, false],
+  countdown:     [true, false],
+  keepDays:      ['3', '30', '0']
 };
 var DRIVE_MIME = { mp4: 'video/mp4', webm: 'video/webm' };
 
@@ -144,6 +154,7 @@ async function deleteRecording(id) {
 // "Check Internet connection" error and silently dropped files.
 
 function recordingFile(rec) {
+  if (rec.kind === 'shot') return { name: stashSafeName(rec.title) + '.png', mime: 'image/png' };
   var fmt = DRIVE_MIME[rec.format] ? rec.format : 'webm';
   return { name: stashSafeName(rec.title) + '.' + fmt, mime: DRIVE_MIME[fmt] };
 }
@@ -152,7 +163,7 @@ async function downloadRecording(rec) {
   var file = recordingFile(rec);
   var recordingId = rec.id, name = file.name;
 
-  if (STATE.settings.saveTo === 'cloud') {
+  if (STATE.settings.saveTo === 'cloud' && rec.kind !== 'shot') {
     return await uploadToDrive(recordingId, name, file.mime);
   }
   try {
@@ -174,14 +185,21 @@ async function captureTab(windowId) {
   return chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
 }
 
-/* ── Screenshot delivery (PNG or high-quality PDF) ──────────── */
+/* ── Screenshot delivery ────────────────────────────────────── */
 //
-// The offscreen document crops/encodes and saves straight to Downloads.
+// The offscreen document crops/encodes and stores the image in the Library;
+// it then opens in the editor, or downloads directly if the user prefers.
 
 async function saveShot(msg) {
   await ensureOffscreen();
-  var r = await sendToOffscreen(Object.assign({ format: STATE.settings.captureFormat }, msg));
-  return r && r.success ? { success: true } : { error: (r && r.error) || 'Screenshot failed' };
+  var now = new Date(), s = STATE.settings, direct = s.afterShot === 'save';
+  var id = 'shot_' + now.getTime() + '_' + Math.random().toString(36).slice(2, 8);
+  var title = 'Screenshot ' + now.toLocaleString();
+  var r = await sendToOffscreen(Object.assign({ id: id, filename: stashSafeName(title), download: direct ? s.captureFormat : null }, msg));
+  if (!r || !r.success) return { error: (r && r.error) || 'Screenshot failed' };
+  await addRecording({ id: id, kind: 'shot', title: title, format: 'png', timestamp: now.getTime(), size: r.size, thumb: r.thumb });
+  if (!direct) await chrome.tabs.create({ url: chrome.runtime.getURL('view.html?id=' + id) });
+  return { success: true };
 }
 
 /* ── Google Drive (optional) ────────────────────────────────── */
@@ -230,8 +248,15 @@ function getElapsed() {
 
 /* Stop the active tab/screen recording, save it, and reset. Reused by the
    STOP_RECORDING message and the long-recording notification. */
+var stopping = false;
 async function stopTabScreen() {
   if (!STATE.isRecording || STATE.mode === 'camera') return { error: 'Not recording' };
+  if (stopping) return { error: 'Already saving' };
+  stopping = true;
+  try { return await saveTabScreen(); } finally { stopping = false; }
+}
+
+async function saveTabScreen() {
   var dur = getElapsed();
   var sr  = await sendToOffscreen({ type: 'STOP_RECORDING', recordingId: STATE.recordingId });
   if (!sr || sr.error) return { error: (sr && sr.error) || 'Failed to stop recording' };
@@ -240,7 +265,7 @@ async function stopTabScreen() {
   var meta = {
     id: STATE.recordingId, title: 'Recording ' + new Date().toLocaleString(),
     duration: dur, format: sr.actualFormat || STATE.settings.outputFormat,
-    timestamp: Date.now(), size: sr.size || 0
+    timestamp: Date.now(), size: sr.size || 0, thumb: sr.thumb || ''
   };
   var toolbarTabId = STATE.toolbarTabId;
   await addRecording(meta);
@@ -294,8 +319,8 @@ async function stopFromNotification() {
 // a content script on every site.
 async function showToolbar(tabId) {
   try {
-    await chrome.scripting.insertCSS({ target: { tabId: tabId }, files: ['content.css'] });
-    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['content.js'] });
+    await chrome.scripting.insertCSS({ target: { tabId: tabId }, files: ['draw.css', 'content.css'] });
+    await chrome.scripting.executeScript({ target: { tabId: tabId }, files: ['draw.js', 'content.js'] });
     await chrome.tabs.sendMessage(tabId, stateMessage());
   } catch (e) { /* restricted page (chrome://, Web Store) — popup still controls it */ }
 }
@@ -304,7 +329,8 @@ function stateMessage() {
   return {
     target: 'popup', type: 'STATE_UPDATE',
     isRecording: STATE.isRecording, isPaused: STATE.isPaused,
-    elapsed: getElapsed(), mode: STATE.mode
+    elapsed: getElapsed(), mode: STATE.mode,
+    webcam: STATE.settings.webcam, clickFx: STATE.settings.clickFx
   };
 }
 
@@ -313,6 +339,133 @@ function broadcastState() {
   chrome.runtime.sendMessage(message).catch(function() {});
   if (STATE.toolbarTabId) chrome.tabs.sendMessage(STATE.toolbarTabId, message).catch(function() {});
 }
+
+/* ── Start a recording ──────────────────────────────────────── */
+
+async function activeTab() {
+  return (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+}
+
+async function startRecording(tabId, access) {
+  if (STATE.isRecording || STATE.isPending) return { error: 'Already recording' };
+  STATE.isPending = true;
+  try {
+    await loadSettings();
+    var r = STATE.settings.captureMode === 'camera' ? await openCameraWindow() : await recordTabOrScreen(tabId, access);
+    if (r.error || r.permit) resetState();
+    return r;
+  } catch (e) {
+    resetState();
+    return { error: e.message };
+  }
+}
+
+function newRecordingId() { return 'rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8); }
+
+async function openCameraWindow() {
+  STATE.recordingId = newRecordingId();
+  STATE.mode = 'camera';
+  var win = await chrome.windows.create({
+    url: chrome.runtime.getURL('camera.html'),
+    type: 'popup', width: 760, height: 680, focused: true
+  });
+  STATE.cameraWindowId = win.id;
+  return { success: true, pending: true, camera: true };
+}
+
+async function recordTabOrScreen(tabId, access) {
+  var s = STATE.settings;
+  if (!tabId) { var tab = await activeTab(); tabId = tab && tab.id; }
+  await ensureOffscreen();
+
+  // The offscreen recorder can't show Chrome's permission prompt, so ask on a
+  // visible page first; permit.html then restarts this for the same tab.
+  // "Allow this time" ends when that page closes, so check again after it has.
+  if (access !== 'skip') {
+    if (access === 'granted') await new Promise(function(r) { setTimeout(r, 500); });
+    var perms = await sendToOffscreen({ type: 'MEDIA_PERMS' }) || {};
+    var ask = (s.includeMic && perms.microphone === 'prompt' ? '&audio=1' : '') + (s.webcam && perms.camera === 'prompt' ? '&video=1' : '');
+    if (ask) {
+      await chrome.windows.create({ url: chrome.runtime.getURL('permit.html?tab=' + (tabId || 0) + ask + (access === 'granted' ? '&again=1' : '')), type: 'popup', width: 520, height: 440, focused: true });
+      return { success: true, pending: true, permit: true };
+    }
+  }
+
+  STATE.recordingId = newRecordingId();
+  STATE.mode = s.captureMode; // 'screen' | 'tab'
+  STATE.toolbarTabId = tabId || null;
+
+  var streamId = null;
+  if (s.captureMode === 'tab' && tabId) {
+    streamId = await new Promise(function(res, rej) {
+      chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, function(id) {
+        if (chrome.runtime.lastError) rej(new Error(chrome.runtime.lastError.message)); else res(id);
+      });
+    });
+  }
+
+  // Acquire everything first (the screen picker can take a while), then count down
+  var r = await sendToOffscreen({ type: 'START_RECORDING', settings: s, streamId: streamId });
+  if (!r || r.error) return { error: (r && r.error) || 'Could not start recording' };
+  if (s.countdown) await countdown(tabId);
+  var begun = await sendToOffscreen({ type: 'BEGIN_RECORDING' });
+  if (!begun || begun.error) return { error: (begun && begun.error) || 'Could not start recording' };
+
+  STATE.startTime = Date.now(); STATE.pausedDuration = 0; STATE.pauseStart = 0;
+  STATE.isRecording = true; STATE.isPaused = false; STATE.isPending = false;
+  chrome.action.setBadgeText({ text: 'REC' });
+  chrome.action.setBadgeBackgroundColor({ color: '#E5484D' });
+  armRecLimitAlarm();
+  broadcastState();
+  if (tabId) showToolbar(tabId);
+
+  return { success: true, recordingId: STATE.recordingId, mode: STATE.mode, elapsed: 0,
+           actualFormat: r.actualFormat || s.outputFormat, warning: r.warning || null };
+}
+
+// 3-2-1 on the badge, and over the page where Stash may draw
+async function countdown(tabId) {
+  chrome.action.setBadgeBackgroundColor({ color: '#5B6EF5' });
+  for (var n = 3; n >= 0; n--) {
+    chrome.action.setBadgeText({ text: n ? String(n) : '' });
+    var drawn = tabId ? chrome.scripting.executeScript({ target: { tabId: tabId }, injectImmediately: true, func: drawCount, args: [n] }).catch(function() {}) : null;
+    if (n) await new Promise(function(r) { setTimeout(r, 1000); });
+    else await drawn;   // number is off the page before the first frame
+  }
+}
+
+// Runs in the page
+function drawCount(n) {
+  var el = document.getElementById('stash-count');
+  if (!n) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('div'); el.id = 'stash-count';
+    el.style.cssText = 'position:fixed;inset:0;margin:auto;width:140px;height:140px;border-radius:50%;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:rgba(14,15,18,.88);color:#fff;font:700 72px/1 -apple-system,system-ui,sans-serif;pointer-events:none;';
+    document.documentElement.appendChild(el);
+  }
+  el.textContent = n;
+}
+
+// Shortcuts and the permission page have no popup to show a problem in
+function notifyProblem(res) {
+  var text = res && (res.error || res.warning);
+  if (text) chrome.notifications.create({ type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon128.png'), title: 'Stash', message: text });
+}
+
+/* ── Keyboard shortcuts ─────────────────────────────────────── */
+
+var SHOT_COMMANDS = { 'shot-visible': 'SCREENSHOT_VISIBLE', 'shot-full': 'SCREENSHOT_FULL', 'shot-area': 'START_AREA_SELECT' };
+
+chrome.commands.onCommand.addListener(async function(command) {
+  try {
+    if (command === 'toggle-recording') {
+      if (STATE.isRecording) await stopFromNotification();
+      else notifyProblem(await startRecording());
+    } else if (SHOT_COMMANDS[command]) {
+      notifyProblem(await handleMessage({ type: SHOT_COMMANDS[command] }, {}));
+    }
+  } catch (e) { notifyProblem({ error: e.message }); }
+});
 
 /* ── Message Router ─────────────────────────────────────────── */
 
@@ -346,53 +499,15 @@ async function handleMessage(msg, sender) {
 
   /* ══ Recording ══════════════════════════════════════════════ */
 
+  // tabId + access ('granted' | 'skip') come from permit.html once the user has answered
   case 'START_RECORDING': {
-    if (STATE.isRecording || STATE.isPending) return { error: 'Already recording' };
-    await loadSettings();
-    STATE.recordingId = 'rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-
-    /* ── Camera → dedicated window ────────────────────────── */
-    if (STATE.settings.captureMode === 'camera') {
-      STATE.mode = 'camera';
-      STATE.isPending = true;
-      var win = await chrome.windows.create({
-        url: chrome.runtime.getURL('camera.html'),
-        type: 'popup', width: 760, height: 680, focused: true
-      });
-      STATE.cameraWindowId = win.id;
-      return { success: true, pending: true, camera: true };
-    }
-
-    /* ── Tab / Screen → offscreen ─────────────────────────── */
-    STATE.mode = STATE.settings.captureMode; // 'screen' | 'tab'
-    await ensureOffscreen();
-    STATE.startTime = Date.now(); STATE.pausedDuration = 0; STATE.pauseStart = 0;
-
-    var streamId  = null;
-    var targetTab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
-    STATE.toolbarTabId = targetTab && targetTab.id ? targetTab.id : null;
-
-    if (STATE.settings.captureMode === 'tab' && targetTab) {
-      streamId = await new Promise(function(res, rej) {
-        chrome.tabCapture.getMediaStreamId({ targetTabId: targetTab.id }, function(id) {
-          if (chrome.runtime.lastError) rej(new Error(chrome.runtime.lastError.message)); else res(id);
-        });
-      });
-    }
-
-    var r = await sendToOffscreen({ type: 'START_RECORDING', settings: STATE.settings, recordingId: STATE.recordingId, streamId: streamId });
-    if (r && r.error) { STATE.recordingId = null; STATE.mode = null; return { error: r.error }; }
-
-    STATE.isRecording = true; STATE.isPaused = false;
-    chrome.action.setBadgeText({ text: 'REC' });
-    chrome.action.setBadgeBackgroundColor({ color: '#e85d04' });
-    armRecLimitAlarm();
-    broadcastState();
-    if (STATE.toolbarTabId) showToolbar(STATE.toolbarTabId);
-
-    return { success: true, recordingId: STATE.recordingId, mode: STATE.mode, elapsed: 0,
-             actualFormat: r.actualFormat || STATE.settings.outputFormat, warning: r.warning || null };
+    var res = await startRecording(msg.tabId, msg.access);
+    if (msg.access) notifyProblem(res);
+    return res;
   }
+
+  case 'BUBBLE_OK':   // bubble.html asking whether it may open the camera
+    return { allowed: STATE.isRecording && STATE.settings.webcam && !!sender.tab && sender.tab.id === STATE.toolbarTabId };
 
   /* ── Camera window lifecycle ────────────────────────────── */
 
@@ -403,7 +518,7 @@ async function handleMessage(msg, sender) {
     STATE.isRecording = true; STATE.isPaused = false; STATE.isPending = false;
     STATE.startTime = Date.now(); STATE.pausedDuration = 0; STATE.pauseStart = 0;
     chrome.action.setBadgeText({ text: 'CAM' });
-    chrome.action.setBadgeBackgroundColor({ color: '#e85d04' });
+    chrome.action.setBadgeBackgroundColor({ color: '#E5484D' });
     armRecLimitAlarm();
     broadcastState();
     return { success: true };
@@ -412,7 +527,8 @@ async function handleMessage(msg, sender) {
     var cm = msg.recording || {};
     if (typeof cm.id !== 'string') return { error: 'Invalid recording' };
     await addRecording({ id: cm.id, title: String(cm.title || 'Camera'), duration: +cm.duration || 0,
-                         format: DRIVE_MIME[cm.format] ? cm.format : 'webm', timestamp: Date.now(), size: +cm.size || 0 });
+                         format: DRIVE_MIME[cm.format] ? cm.format : 'webm', timestamp: Date.now(), size: +cm.size || 0,
+                         thumb: String(cm.thumb || '') });
     return { success: true };
   }
 
@@ -473,13 +589,22 @@ async function handleMessage(msg, sender) {
   case 'GET_RECORDINGS':
     return await getRecordings();
 
+  case 'RENAME_RECORDING': {
+    var newTitle = String(msg.title || '').trim().slice(0, 120);
+    if (!newTitle) return { error: 'Name can’t be empty' };
+    await updateRecordings(function(recs) {
+      return recs.map(function(x) { return x.id === msg.recordingId ? Object.assign({}, x, { title: newTitle }) : x; });
+    });
+    return { success: true };
+  }
+
   case 'DELETE_RECORDING':
     return await deleteRecording(msg.recordingId);
 
   /* ══ Screenshots ════════════════════════════════════════════ */
 
   case 'START_AREA_SELECT': {
-    var sat = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+    var sat = await activeTab();
     if (!sat || !sat.id) return { error: 'No tab' };
     await chrome.scripting.executeScript({
       target: { tabId: sat.id },
@@ -488,7 +613,7 @@ async function handleMessage(msg, sender) {
         var ov = document.createElement('div'); ov.id = 'stash-area-overlay';
         ov.style.cssText = 'position:fixed;inset:0;z-index:2147483647;cursor:crosshair;background:rgba(0,0,0,0.3);';
         var bx = document.createElement('div');
-        bx.style.cssText = 'position:absolute;border:2px dashed #e85d04;background:rgba(232,93,4,0.06);display:none;pointer-events:none;box-shadow:0 0 0 9999px rgba(0,0,0,0.35);';
+        bx.style.cssText = 'position:absolute;border:2px dashed #EC4899;background:rgba(236,72,153,0.06);display:none;pointer-events:none;box-shadow:0 0 0 9999px rgba(0,0,0,0.35);';
         ov.appendChild(bx);
         var ht = document.createElement('div');
         ht.textContent = 'Drag to select · ESC to cancel';
@@ -507,17 +632,17 @@ async function handleMessage(msg, sender) {
 
   case 'SCREENSHOT_VISIBLE': {
     await loadSettings();
-    var vt = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+    var vt = await activeTab();
     if (!vt) return { error: 'No tab' };
     try {
       var vd = await captureTab(vt.windowId);
-      return await saveShot({ type: 'SAVE_SHOT', dataUrl: vd, filename: 'Screenshot_' + Date.now() });
+      return await saveShot({ type: 'SAVE_SHOT', dataUrl: vd });
     } catch (e) { return { error: e.message }; }
   }
 
   case 'SCREENSHOT_FULL': {
     await loadSettings();
-    var ft = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+    var ft = await activeTab();
     if (!ft) return { error: 'No tab' };
     var dm = (await chrome.scripting.executeScript({
       target: { tabId: ft.id },
@@ -538,7 +663,21 @@ async function handleMessage(msg, sender) {
       await ensureOffscreen();
       await sendToOffscreen({ type: 'STITCH_BEGIN', width: Math.round(dm.vw * dm.dpr), height: Math.round(dm.sh * dm.dpr) });
       for (var y = 0; y < dm.sh; y += dm.vh) {
-        await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) { window.scrollTo(0, s); }, args: [y] });
+        await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) {
+          // After the first slice, bars that follow the scroll would repeat: hide
+          // fixed ones, and let sticky ones sit at their own place in the page
+          if (s && !window.stashBars) {
+            window.stashBars = [];
+            document.querySelectorAll('body *').forEach(function(el) {
+              var pos = getComputedStyle(el).position;
+              if (pos !== 'fixed' && pos !== 'sticky') return;
+              window.stashBars.push([el, el.getAttribute('style')]);
+              if (pos === 'fixed') el.style.setProperty('visibility', 'hidden', 'important');
+              else { el.style.setProperty('position', 'relative', 'important'); el.style.setProperty('inset', 'auto', 'important'); }
+            });
+          }
+          window.scrollTo(0, s);
+        }, args: [y] });
         await new Promise(function(r) { setTimeout(r, 450); });
         var actualY = (await chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function() { return window.scrollY; } }))[0].result;
         var part = await captureTab(ft.windowId);
@@ -546,12 +685,14 @@ async function handleMessage(msg, sender) {
         if (!ar || ar.error) throw new Error((ar && ar.error) || 'Stitch failed');
       }
       await restoreScroll();
-      return await saveShot({ type: 'STITCH_SAVE', filename: 'Screenshot_Full_' + Date.now() });
+      return await saveShot({ type: 'STITCH_SAVE' });
     } catch (e) { await restoreScroll(); return { error: e.message }; }
     function restoreScroll() {
       return chrome.scripting.executeScript({ target: { tabId: ft.id }, func: function(s) {
         var de = document.documentElement;
         de.style.scrollbarWidth = de.dataset.stashSb || ''; delete de.dataset.stashSb;
+        (window.stashBars || []).forEach(function(b) { if (b[1] === null) b[0].removeAttribute('style'); else b[0].setAttribute('style', b[1]); });
+        window.stashBars = null;
         window.scrollTo(0, s);
       }, args: [dm.sy] }).catch(function() {});
     }
@@ -567,9 +708,9 @@ async function handleMessage(msg, sender) {
       return { error: 'Invalid selection' };
     try {
       var fc = await captureTab(at2.windowId);
-      return await saveShot({ type: 'SAVE_SHOT', dataUrl: fc, filename: 'Screenshot_Area_' + Date.now(),
+      return await saveShot({ type: 'SAVE_SHOT', dataUrl: fc,
         crop: { x: Math.round(rect.x * dpr), y: Math.round(rect.y * dpr), w: Math.round(rect.w * dpr), h: Math.round(rect.h * dpr) } });
-    } catch (e) { return { error: e.message }; }
+    } catch (e) { notifyProblem({ error: e.message }); return { error: e.message }; }
   }
 
   default: return {};
@@ -584,7 +725,9 @@ chrome.windows.onRemoved.addListener(function(windowId) {
 });
 
 async function cleanupOldRecordings() {
-  var CUT = Date.now() - (3 * 86400000);
+  var days = Number((await loadSettings()).keepDays);
+  if (!days) return;
+  var CUT = Date.now() - days * 86400000;
   var stale = function(r) { return r.timestamp && r.timestamp < CUT; };
   var old = (await getRecordings()).filter(stale);
   if (old.length === 0) return;

@@ -1,0 +1,11 @@
+/* Stash — drawing tools, shared by the editor and the in-page toolbar.
+   Doubled class names out-rank most host-page button styles. */
+.stash-tools{display:flex;align-items:center;gap:4px}
+.stash-tools .stash-tool.stash-tool{width:34px;height:34px;min-width:0;margin:0;padding:0;display:flex;align-items:center;justify-content:center;border:0;border-radius:10px;background:transparent;color:#AEB4BF;cursor:pointer;box-shadow:none}
+.stash-tools .stash-tool.stash-tool:hover{background:rgba(255,255,255,.1);color:#fff}
+.stash-tools .stash-tool.stash-tool[aria-pressed="true"]{background:#5B6EF5;color:#fff}
+.stash-tools .stash-tool svg{width:18px;height:18px}
+.stash-tools .stash-swatch.stash-swatch{width:20px;height:20px;min-width:0;margin:0 3px;padding:0;border:2px solid rgba(255,255,255,.35);border-radius:50%;cursor:pointer;box-shadow:none}
+.stash-tools .stash-swatch.stash-swatch[aria-pressed="true"]{border-color:#fff;box-shadow:0 0 0 2px #5B6EF5}
+.stash-tools button:focus-visible{outline:2px solid #8E9BFF;outline-offset:2px}
+.stash-text.stash-text{position:fixed;z-index:2147483647;transform:translateY(-50%);width:260px;height:auto;margin:0;padding:2px 6px;border:1px dashed #5B6EF5;border-radius:6px;background:rgba(127,127,127,.18);font:600 20px/1.3 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;outline:none;box-shadow:none}

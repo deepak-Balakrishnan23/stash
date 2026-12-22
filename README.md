@@ -13,6 +13,10 @@ Stash is a Chrome extension for screen recording and screenshots — built priva
 
 - 🎥 **Screen recording** — capture your full screen, a specific tab, or your camera
 - 📸 **Screenshots** — visible area, full page, or a selected region, saved as PNG or high-quality PDF
+- ✏️ **Screenshot editor** — crop, arrows, shapes, text, highlight and blur, then copy or download
+- 🖍️ **Annotate while recording** — draw on the page live, highlight clicks, and add a webcam bubble
+- 📚 **Library** — play recordings, reopen screenshots, rename; choose how long items are kept
+- ⌨️ **Shortcuts & countdown** — start recording or capture from the keyboard, with an optional 3-2-1
 - 🎙️ **Audio support** — record with microphone and/or system audio
 - 💾 **Local-first** — all recordings saved directly to your device
 - ☁️ **Optional Google Drive** — save to Drive if you want to, never required
@@ -39,7 +43,11 @@ stash/
 ├── background.js            # Service worker — state machine, message router, Drive
 ├── db.js                    # Shared IndexedDB + codec layer (StashDB)
 ├── popup.html / .js / .css  # Extension popup UI
-├── content.js / .css        # In-page recording toolbar (tab/screen)
+├── content.js / .css        # In-page recording toolbar, annotate layer, click highlights
+├── draw.js / .css           # Drawing board shared by the toolbar and the editor
+├── view.html / .js / .css   # Screenshot editor and recording player
+├── bubble.html / .js        # Webcam bubble framed into the recorded tab
+├── permit.html / .js        # Asks for microphone/camera access before recording
 ├── camera.html / .js / .css # Dedicated camera-recording window
 ├── offscreen/
 │   ├── offscreen.html       # Offscreen document host (loads db.js)
@@ -56,8 +64,24 @@ stash/
 - **Camera** — opens a dedicated window (`camera.html`) with live preview and its
   own controls. Works everywhere, including restricted pages where in-page
   injection isn't allowed.
+- **On-page tools** — the toolbar, annotations, click highlights and webcam bubble
+  live in the tab you started from. Moving to a different site removes them (the
+  recording carries on); some sites also block cameras inside the page.
+- **Microphone** — Chrome can't ask for access from the hidden recorder, so Stash
+  opens a small window the first time, then starts recording.
 - **Format** — MP4 (H.264/AAC) is the default and is recorded natively on modern
   Chrome. Browsers without MP4 support fall back to WebM and show a notice.
+
+## Shortcuts
+
+| Action | Default |
+|---|---|
+| Start or stop recording | `Alt+Shift+R` |
+| Screenshot: visible area | `Alt+Shift+V` |
+| Screenshot: full page | `Alt+Shift+F` |
+| Screenshot: selected region | `Alt+Shift+A` |
+
+Change them at `chrome://extensions/shortcuts`.
 
 ## Permissions
 
@@ -68,8 +92,8 @@ stash/
 | `scripting` | In-page toolbar + screenshot selection overlays |
 | `offscreen` | Run media encoding in a background document |
 | `activeTab` | Capture the visible tab for screenshots |
-| `alarms` | Daily cleanup of old recordings, long-recording check-ins |
-| `notifications` | "Still recording?" prompt every 10 minutes |
+| `alarms` | Daily cleanup of Library items past the time you chose, long-recording check-ins |
+| `notifications` | "Still recording?" prompt every 10 minutes, and problems when no popup is open |
 | `identity` *(optional)* | Requested only when you connect Google Drive |
 
 ## Privacy

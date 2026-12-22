@@ -38,22 +38,31 @@ var SEG_INDEX = { screen: 0, tab: 1, camera: 2 };
 function setSeg(mode) {
   var seg = document.querySelector('#p-record .seg');
   if (seg) seg.style.setProperty('--seg-i', SEG_INDEX[mode] != null ? SEG_INDEX[mode] : 1);
+  setExtras();
 }
+// Webcam + click highlights draw on a page, and are fixed once recording starts
+function setExtras() { $('#page-extras').classList.toggle('hidden', isRec || settings.captureMode === 'camera'); }
 
 document.querySelectorAll('#p-record .mode-card[data-mode]').forEach(function(c) {
   c.onclick = function() {
     if (isRec) return; // can't change mode mid-recording
     document.querySelectorAll('#p-record .mode-card[data-mode]').forEach(function(x) { x.classList.remove('active'); x.setAttribute('aria-checked', 'false'); });
     c.classList.add('active'); c.setAttribute('aria-checked', 'true');
-    setSeg(c.dataset.mode);
     settings.captureMode = c.dataset.mode; save();
+    setSeg(c.dataset.mode);
   };
 });
 
-/* ── Audio Toggles ──────────────────────────────────────────── */
+/* ── Toggles ────────────────────────────────────────────────── */
 
-$('#opt-mic').onclick   = function() { this.classList.toggle('off'); var on = !this.classList.contains('off'); this.setAttribute('aria-pressed', String(on)); settings.includeMic = on; save(); };
-$('#opt-audio').onclick = function() { this.classList.toggle('off'); var on = !this.classList.contains('off'); this.setAttribute('aria-pressed', String(on)); settings.includeSystemAudio = on; save(); };
+var TOGGLES = { '#opt-mic': 'includeMic', '#opt-audio': 'includeSystemAudio', '#opt-webcam': 'webcam', '#opt-clicks': 'clickFx', '#opt-countdown': 'countdown' };
+function showToggle(id) {
+  var on = !!settings[TOGGLES[id]];
+  $(id).classList.toggle('off', !on); $(id).setAttribute('aria-pressed', String(on));
+}
+Object.keys(TOGGLES).forEach(function(id) {
+  $(id).onclick = function() { settings[TOGGLES[id]] = !settings[TOGGLES[id]]; showToggle(id); save(); };
+});
 
 /* ── Dropdowns ──────────────────────────────────────────────── */
 
@@ -77,27 +86,31 @@ function closeAllDd() {
   document.querySelectorAll('.dd-open').forEach(function(f) { f.classList.remove('dd-open'); });
 }
 document.addEventListener('click', closeAllDd);
-ddToggle('#opt-format',    '#dd-format');
-ddToggle('#opt-res',       '#dd-res');
-ddToggle('#opt-save',      '#dd-save');
-ddToggle('#opt-ss-format', '#dd-ss-format');
+ddToggle('#opt-save', '#dd-save');
 
-function ddBind(ddId, lblId, key) {
-  $(ddId).querySelectorAll('.dd-item').forEach(function(it) {
+// name → setting, for #opt-<name>, #dd-<name> and #lbl-<name>
+var SELECTS = { format: 'outputFormat', res: 'resolution', 'ss-format': 'captureFormat', after: 'afterShot', keep: 'keepDays' };
+
+// Marks the chosen option and shows its name ("1080p · FHD" → "1080p")
+function showSelect(name, value) {
+  $('#dd-' + name).querySelectorAll('.dd-item').forEach(function(it) {
+    it.classList.toggle('active', it.dataset.v === value);
+    if (it.dataset.v === value) $('#lbl-' + name).textContent = it.textContent.split(' · ')[0];
+  });
+  if (name === 'after') $('#ss-format-field').classList.toggle('hidden', value !== 'save');   // the editor offers both formats
+}
+Object.keys(SELECTS).forEach(function(name) {
+  ddToggle('#opt-' + name, '#dd-' + name);
+  $('#dd-' + name).querySelectorAll('.dd-item').forEach(function(it) {
     it.onclick = function(e) {
       e.stopPropagation();
-      $(ddId).querySelectorAll('.dd-item').forEach(function(x) { x.classList.remove('active'); });
-      it.classList.add('active');
-      $(lblId).textContent = it.dataset.v.toUpperCase();
-      settings[key] = it.dataset.v;
+      settings[SELECTS[name]] = it.dataset.v;
+      showSelect(name, it.dataset.v);
       closeAllDd();
       save();
     };
   });
-}
-ddBind('#dd-format',    '#lbl-format',    'outputFormat');
-ddBind('#dd-res',       '#lbl-res',       'resolution');
-ddBind('#dd-ss-format', '#lbl-ss-format', 'captureFormat');
+});
 
 // Save destination — request the optional Drive permission lazily
 $('#dd-save').querySelectorAll('.dd-item').forEach(function(it) {
@@ -112,9 +125,7 @@ $('#dd-save').querySelectorAll('.dd-item').forEach(function(it) {
       var check = await chrome.runtime.sendMessage({ type: 'CHECK_DRIVE_AUTH' });
       if (!check || !check.connected) { toast('Drive not connected', 'err'); showView('settings'); return; }
     }
-    $('#dd-save').querySelectorAll('.dd-item').forEach(function(x) { x.classList.remove('active'); });
-    it.classList.add('active');
-    $('#lbl-save').textContent = it.dataset.v === 'cloud' ? 'Drive' : 'Local';
+    showSelect('save', it.dataset.v);
     settings.saveTo = it.dataset.v; save();
   };
 });
@@ -143,18 +154,9 @@ function applyUI() {
     c.classList.toggle('active', on); c.setAttribute('aria-checked', on ? 'true' : 'false');
   });
   setSeg(settings.captureMode || 'tab');
-  $('#opt-mic').classList.toggle('off',   settings.includeMic === false);
-  $('#opt-mic').setAttribute('aria-pressed', String(settings.includeMic !== false));
-  $('#opt-audio').classList.toggle('off', settings.includeSystemAudio === false);
-  $('#opt-audio').setAttribute('aria-pressed', String(settings.includeSystemAudio !== false));
-  $('#lbl-format').textContent    = (settings.outputFormat || 'mp4').toUpperCase();
-  $('#lbl-res').textContent       = settings.resolution || '1080p';
-  $('#lbl-save').textContent      = settings.saveTo === 'cloud' ? 'Drive' : 'Local';
-  $('#lbl-ss-format').textContent = (settings.captureFormat || 'png').toUpperCase();
-  $('#dd-format').querySelectorAll('.dd-item').forEach(function(i)    { i.classList.toggle('active', i.dataset.v === (settings.outputFormat  || 'mp4')); });
-  $('#dd-res').querySelectorAll('.dd-item').forEach(function(i)       { i.classList.toggle('active', i.dataset.v === (settings.resolution    || '1080p')); });
-  $('#dd-save').querySelectorAll('.dd-item').forEach(function(i)      { i.classList.toggle('active', i.dataset.v === (settings.saveTo        || 'local')); });
-  $('#dd-ss-format').querySelectorAll('.dd-item').forEach(function(i) { i.classList.toggle('active', i.dataset.v === (settings.captureFormat || 'png')); });
+  Object.keys(TOGGLES).forEach(showToggle);
+  Object.keys(SELECTS).forEach(function(name) { showSelect(name, settings[SELECTS[name]]); });
+  showSelect('save', settings.saveTo);
 }
 
 /* ── Timer ──────────────────────────────────────────────────── */
@@ -197,6 +199,10 @@ async function doStart() {
   try {
     var r = await chrome.runtime.sendMessage({ type: 'START_RECORDING' });
     if (r && r.error) { toast(r.error, 'err'); el.recLbl.textContent = 'Start Recording'; el.recBtn.style.pointerEvents = ''; return; }
+    if (r && r.permit) {
+      el.recLbl.textContent = 'Allow access to continue'; el.recBtn.style.pointerEvents = '';
+      return;
+    }
     if (r && r.pending) {
       // Camera opens in its own window; popup hands off
       el.recLbl.textContent = 'Camera window opened';
@@ -236,6 +242,7 @@ async function doStop() {
 
 function updateRecUI() {
   var isCam = (settings._activeMode === 'camera');
+  setExtras();
   if (isRec) {
     el.recSt.classList.remove('hidden'); el.recBtn.classList.add('on');
     el.recLbl.textContent = isCam ? 'Camera active' : 'Stop Recording';
@@ -277,15 +284,15 @@ async function runShot(btn, type) {
   rows.forEach(function(r) { r.classList.remove('disabled'); });
   capturing = false;
   if (res && res.error) { toast(res.error, 'err'); }
-  else { shutter(); toast('Screenshot saved', 'ok'); }
+  else { shutter(); toast(settings.afterShot === 'save' ? 'Screenshot saved' : 'Opened in the editor', 'ok'); }
 }
 
 $('#btn-ss-visible').onclick = function() { runShot(this, 'SCREENSHOT_VISIBLE'); };
 $('#btn-ss-full').onclick    = function() { runShot(this, 'SCREENSHOT_FULL'); };
-$('#btn-ss-area').onclick    = function() {
+$('#btn-ss-area').onclick    = async function() {
   if (capturing) return;                 // blocked while another capture runs
-  chrome.runtime.sendMessage({ type: 'START_AREA_SELECT' });
-  window.close();
+  var r = await chrome.runtime.sendMessage({ type: 'START_AREA_SELECT' });
+  if (r && r.error) toast(r.error, 'err'); else window.close();
 };
 
 /* ── Library ────────────────────────────────────────────────── */
@@ -294,37 +301,64 @@ async function loadLib() {
   try {
     var recs = (await chrome.runtime.sendMessage({ type: 'GET_RECORDINGS' })) || [];
     el.count.textContent = recs.length;
+    $('#lib-hint').textContent = settings.keepDays === '0' ? 'Kept until you delete them.' : 'Items are removed after ' + settings.keepDays + ' days. Change this in Settings.';
     el.libList.querySelectorAll('.lib-item').forEach(function(x) { x.remove(); });
     if (!recs.length) { el.empty.style.display = 'flex'; return; }
     el.empty.style.display = 'none';
     recs.forEach(function(rec) {
       var d = document.createElement('div'); d.className = 'lib-item'; d.setAttribute('role', 'listitem');
 
-      var ico = document.createElement('div'); ico.className = 'lib-ico';
-      ico.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+      var isShot = rec.kind === 'shot', ico;
+      if (rec.thumb) { ico = document.createElement('img'); ico.className = 'lib-thumb'; ico.alt = ''; ico.src = rec.thumb; }
+      else {
+        ico = document.createElement('div'); ico.className = 'lib-ico';
+        ico.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+      }
 
       var info = document.createElement('div'); info.className = 'lib-info';
       var title = document.createElement('div'); title.className = 'lib-title'; title.textContent = rec.title || 'Recording';
       var meta = document.createElement('div'); meta.className = 'lib-meta';
-      [fmtDur(rec.duration), (rec.format || 'webm').toUpperCase(), fmtSize(rec.size)].forEach(function(t) {
+      (isShot ? [] : [fmtDur(rec.duration)]).concat((rec.format || 'webm').toUpperCase(), fmtSize(rec.size)).forEach(function(t) {
         var sp = document.createElement('span'); sp.textContent = t; meta.appendChild(sp);
       });
       info.appendChild(title); info.appendChild(meta);
 
       var acts = document.createElement('div'); acts.className = 'lib-actions';
+      var renBtn = document.createElement('button'); renBtn.className = 'lib-act'; renBtn.title = 'Rename'; renBtn.setAttribute('aria-label', 'Rename');
+      renBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
       var dlBtn = document.createElement('button'); dlBtn.className = 'lib-act dl'; dlBtn.title = 'Download'; dlBtn.setAttribute('aria-label', 'Download');
       dlBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
       var delBtn = document.createElement('button'); delBtn.className = 'lib-act del'; delBtn.title = 'Delete'; delBtn.setAttribute('aria-label', 'Delete');
       delBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
-      acts.appendChild(dlBtn); acts.appendChild(delBtn);
+      acts.appendChild(renBtn); acts.appendChild(dlBtn); acts.appendChild(delBtn);
 
-      d.appendChild(ico); d.appendChild(info); d.appendChild(acts);
+      var open = document.createElement('button'); open.className = 'lib-open';
+      open.title = (isShot ? 'Open ' : 'Play ') + (rec.title || '');
+      open.appendChild(ico); open.appendChild(info);
+      open.onclick = function() { chrome.tabs.create({ url: chrome.runtime.getURL('view.html?id=' + encodeURIComponent(rec.id)) }); };
+      d.appendChild(open); d.appendChild(acts);
+
+      renBtn.onclick = function() {
+        var inp = document.createElement('input'), done = false;
+        async function finish(keep) {
+          if (done) return; done = true;
+          if (keep && inp.value.trim()) await chrome.runtime.sendMessage({ type: 'RENAME_RECORDING', recordingId: rec.id, title: inp.value });
+          loadLib();
+        }
+        inp.className = 'lib-rename'; inp.value = rec.title || ''; inp.maxLength = 120; inp.setAttribute('aria-label', 'New name');
+        inp.onkeydown = function(e) {
+          if (e.key === 'Enter') finish(true);
+          else if (e.key === 'Escape') { e.preventDefault(); finish(false); }   // keep the popup open
+        };
+        inp.onblur = function() { finish(true); };
+        open.replaceWith(inp); acts.remove(); inp.select();
+      };
 
       dlBtn.onclick = async function() {
         dlBtn.style.pointerEvents = 'none';
         var res = await chrome.runtime.sendMessage({ type: 'DOWNLOAD_RECORDING', recordingId: rec.id });
         dlBtn.style.pointerEvents = '';
-        toast(res && res.error ? res.error : (settings.saveTo === 'cloud' ? 'Uploaded' : 'Downloaded'), res && res.error ? 'err' : 'ok');
+        toast(res && res.error ? res.error : (settings.saveTo === 'cloud' && !isShot ? 'Uploaded' : 'Downloaded'), res && res.error ? 'err' : 'ok');
       };
       delBtn.onclick = async function() {
         delBtn.style.pointerEvents = 'none';
@@ -379,6 +413,18 @@ chrome.runtime.onMessage.addListener(function(m) {
   if (m.elapsed) el.recTm.textContent = stashFmtTime(m.elapsed);
   if (isRec) startTimer(); else clearInterval(timerIv);
   updateRecUI();
+});
+
+/* ── About + shortcuts ──────────────────────────────────────── */
+
+$('#version').textContent = 'v' + chrome.runtime.getManifest().version;
+$('#btn-keys').onclick = function() { chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }); };
+chrome.commands.getAll(function(cmds) {
+  cmds.filter(function(c) { return c.description; }).forEach(function(c) {
+    var dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = c.description; dd.textContent = c.shortcut || 'Not set';
+    $('#keys').append(dt, dd);
+  });
 });
 
 loadState();
